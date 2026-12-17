@@ -47,4 +47,74 @@
     <origin xyz="0.0 0.0 0.25" rpy="0 0 0"/>
   </joint>
 
+  <!-- Front downward VL53L1X (TCA9548A CH0) — TODO: measure xyz from base_link -->
+  <link name="tof_front_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.005 0.020 0.015"/></geometry>
+      <material name="br_cyan"/>
+    </visual>
+  </link>
+  <joint name="tof_front_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="tof_front_link"/>
+    <origin xyz="0.30 0.00 0.15" rpy="0.0 1.5707963 0.0"/>
+  </joint>
+
+  <!-- Middle downward VL53L1X (TCA9548A CH1) — TODO: measure xyz from base_link -->
+  <link name="tof_mid_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.005 0.020 0.015"/></geometry>
+      <material name="br_cyan"/>
+    </visual>
+  </link>
+  <joint name="tof_mid_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="tof_mid_link"/>
+    <origin xyz="0.00 0.00 0.15" rpy="0.0 1.5707963 0.0"/>
+  </joint>
+
+  <!-- Back downward VL53L1X (TCA9548A CH2) — TODO: measure xyz from base_link -->
+  <link name="tof_rear_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.005 0.020 0.015"/></geometry>
+      <material name="br_cyan"/>
+    </visual>
+  </link>
+  <joint name="tof_rear_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="tof_rear_link"/>
+    <origin xyz="-0.30 0.00 0.15" rpy="0.0 1.5707963 0.0"/>
+  </joint>
+
+  <!-- Rear-Left horizontal VL53L1X (TCA9548A CH3, +X points straight backward) — TODO: measure xyz -->
+  <link name="tof_rear_left_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.005 0.020 0.015"/></geometry>
+      <material name="br_cyan"/>
+    </visual>
+  </link>
+  <joint name="tof_rear_left_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="tof_rear_left_link"/>
+    <origin xyz="-0.35 0.18 0.20" rpy="0.0 0.0 3.1415927"/>
+  </joint>
+
+  <!-- Rear-Right horizontal VL53L1X (TCA9548A CH4, +X points straight backward) — TODO: measure xyz -->
+  <link name="tof_rear_right_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.005 0.020 0.015"/></geometry>
+      <material name="br_cyan"/>
+    </visual>
+  </link>
+  <joint name="tof_rear_right_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="tof_rear_right_link"/>
+    <origin xyz="-0.35 -0.18 0.20" rpy="0.0 0.0 3.1415927"/>
+  </joint>
+
 </robot>
