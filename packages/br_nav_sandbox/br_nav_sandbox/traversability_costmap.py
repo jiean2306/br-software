@@ -333,6 +333,7 @@ class TraversabilityCostmapGenerator:
         origin_y: float = -5.7,
         occupied_threshold: int = 50,
         preserve_unknown: bool = False,
+        extra_lethal_points: Optional[List[Tuple[float, float]]] = None,
     ) -> List[int]:
         """
         Vectorized exact EDT computation of the 0..254 traversability costmap
@@ -347,6 +348,13 @@ class TraversabilityCostmapGenerator:
         occ_arr = np.asarray(occupancy_data, dtype=np.int16).reshape((height, width))
         lethal_mask = occ_arr >= occupied_threshold
 
+        if extra_lethal_points:
+            for wx, wy in extra_lethal_points:
+                cx = int(math.floor((wx - origin_x) / self.resolution))
+                cy = int(math.floor((wy - origin_y) / self.resolution))
+                if 0 <= cx < width and 0 <= cy < height:
+                    lethal_mask[cy, cx] = True
+                 
         if self.enforce_l1_arena_bounds:
             lethal_mask = lethal_mask | self._get_static_restricted_mask(
                 width, height, origin_x, origin_y
@@ -406,6 +414,7 @@ class TraversabilityCostmapGenerator:
             origin_y=origin_y,
             occupied_threshold=occupied_threshold,
             preserve_unknown=preserve_unknown,
+            extra_lethal_points=extra_lethal_points,  
         )
         c_arr = np.asarray(costmap_254, dtype=np.int16)
         g_arr = np.zeros_like(c_arr, dtype=np.int8)
@@ -494,6 +503,7 @@ class TraversabilityCostmapNode(Node):
         self.declare_parameter('base_frame', 'base_link')
 
         self._latest_occ_grid: Optional[OccupancyGrid] = None
+        self._tof_lethal_points: List[Tuple[float, float]] = []
         self._active_level: str = 'ground'
         self._rebuild_generator()
         self.add_on_set_parameters_callback(self._on_parameters_set)
@@ -518,6 +528,9 @@ class TraversabilityCostmapNode(Node):
         )
         self.odom_sub = self.create_subscription(
             Odometry, '/odom', self._odom_cb, 10
+        )
+        self.tof_hazards_sub = self.create_subscription(
+            MakerArray, '/br_tof_hazards', self._tof__hazards_cb, 10
         )
 
         self.footprint_timer = self.create_timer(0.1, self._publish_footprint)
@@ -606,6 +619,19 @@ class TraversabilityCostmapNode(Node):
             self._rebuild_generator()
         self._compute_and_publish(msg)
 
+    def _tof_hazards_cb(self, msg: MarkerArray) -> None:
+        pts: List[Tuple[float, float]] = []
+        for m in msg.markers:
+            # id 0 = confirmed drop-off, id 2 = rear dynamic obstacle (skip id 1 = climbable step)
+            if m.ns == 'tof_hazards' and m.id in (0, 2) and m.action == Marker.ADD:
+                for p in m.points:
+                    pts.append((float(p.x), float(p.y)))
+
+        if pts != self._tof_lethal_points:
+            self._tof_lethal_points = pts
+            if self._latest_occ_grid is not None:
+                self._compute_and_publish(self._latest_occ_grid)
+
     def _republish_latest_costmap(self) -> None:
         if self._latest_occ_grid is not None:
             self._compute_and_publish(self._latest_occ_grid)
@@ -623,6 +649,7 @@ class TraversabilityCostmapNode(Node):
             height=height,
             origin_x=origin_x,
             origin_y=origin_y,
+            extra_lethal_points=self._tof_lethal_points,
         )
 
         stamp = self.get_clock().now().to_msg()
