@@ -105,3 +105,17 @@ odometry:
     imu_timeout_s: 0.25
     encoder_timeout_s: 0.25
     complementary_alpha: 0.98
+
+tof_mux_driver:
+  ros__parameters:
+    i2c_bus: 3
+    mux_address: 0x70
+    downward_distance_mode: 1
+    rear_distance_mode: 2
+    timing_budget_ms: 33
+    poll_rate_hz: 30.0
+    front_channel: 0
+    mid_channel: 1
+    rear_channel: 2
+    rear_left_channel: 3
+    rear_right_channel: 4
