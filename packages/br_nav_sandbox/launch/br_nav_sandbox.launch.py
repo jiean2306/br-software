@@ -80,6 +80,12 @@ def generate_launch_description() -> LaunchDescription:
         default_value='true',
         description='Whether to launch Gazebo Harmonic 3D physics simulator',
     )
+    use_hardware_tof_arg = DeclareLaunchArgument(
+    'use_hardware_tof',
+    default_value='false',
+    description='Launch physical TCA9548A + 5x VL53L1X I2C driver (real robot only)',
+    )
+    use_hardware_tof = LaunchConfiguration('use_hardware_tof')
     headless_arg = DeclareLaunchArgument(
         'headless',
         default_value='false',
@@ -255,6 +261,23 @@ def generate_launch_description() -> LaunchDescription:
         condition=IfCondition(use_teleop_gui),
     )
 
+    tof_mux_driver_node = Node(
+        package='br_nav_sandbox',
+        executable='tof_mux_driver',
+        name='tof_mux_driver',
+        output='screen',
+        parameters=[params_file],
+        condition=IfCondition(use_hardware_tof),
+    ) 
+
+    tof_hazard_monitor_node =Node(
+        package= 'br_nav_sandbox',
+        executable= 'tof_hazard_monitor',
+        name= 'tof_hazard_monitor',
+        output= 'screen',
+        parameters=[params_file],
+    )
+
     return LaunchDescription(
         [
             inflation_radius_arg,
@@ -284,5 +307,7 @@ def generate_launch_description() -> LaunchDescription:
             rviz_simulation_view_node,
             rviz_lidar_mapping_view_node,
             teleop_gui_node,
+            tof_mux_driver_node,
+            tof_hazard_monitor_node,
         ]
     )
