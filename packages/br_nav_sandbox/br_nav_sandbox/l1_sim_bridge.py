@@ -722,14 +722,14 @@ class L1SimBridgeNode(Node):
         t_map_odom.child_frame_id = odom_frame
         t_map_odom.transform.rotation.w = 1.0
 
-        t_base_lidar = TransformStamped()
-        t_base_lidar.header.stamp = now
-        t_base_lidar.header.frame_id = base_frame
-        t_base_lidar.child_frame_id = lidar_frame
-        t_base_lidar.transform.translation.x = float(self.get_parameter('lidar_offset_x').value)
-        t_base_lidar.transform.translation.y = float(self.get_parameter('lidar_offset_y').value)
-        t_base_lidar.transform.translation.z = float(self.get_parameter('lidar_offset_z').value)
-        t_base_lidar.transform.rotation.w = 1.0
+       # t_base_lidar = TransformStamped()
+        #t_base_lidar.header.stamp = now
+        #t_base_lidar.header.frame_id = base_frame
+        #t_base_lidar.child_frame_id = lidar_frame
+        #t_base_lidar.transform.translation.x = float(self.get_parameter('lidar_offset_x').value)
+        #t_base_lidar.transform.translation.y = float(self.get_parameter('lidar_offset_y').value)
+        #t_base_lidar.transform.translation.z = float(self.get_parameter('lidar_offset_z').value)
+        #t_base_lidar.transform.rotation.w = 1.0
 
         self.static_broadcaster.sendTransform([t_map_odom, t_base_lidar])
 
