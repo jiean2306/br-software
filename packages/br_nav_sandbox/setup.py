@@ -41,6 +41,8 @@ setup(
             'teleop_gui = br_nav_sandbox.teleop_gui:main',
             'teleop_keyboard = br_nav_sandbox.teleop_keyboard:main',
             'odometry = br_nav_sandbox.odometry:main',
+            'tof_mux_driver = br_nav_sandbox.tof_mux_driver:main',
+            'tod_hazard_monitor = br_nav_sandbox.tof_hazard_monitor:main',
         ],
     },
 )
