@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+
 """
 Multi-Level TF Tree, Mecanum Kinematics, 3-Stage Wheel-Lifting Step-Climber,
 Path Follower, 3D Arena Visualizer & Analytic 2D LiDAR Raycast Bridge
@@ -49,6 +49,7 @@ from geometry_msgs.msg import PointStamped, TransformStamped, Twist
 from nav_msgs.msg import Odometry, Path
 from sensor_msgs.msg import LaserScan
 from visualization_msgs.msg import Marker, MarkerArray
+from sensor_msgs.msg import Range
 import tf2_ros
 
 from br_nav_sandbox.arena_geometry import (
@@ -515,12 +516,17 @@ class L1SimBridgeNode(Node):
         self.declare_parameter('lidar_offset_y', 0.0)
         self.declare_parameter('lidar_offset_z', 0.25)
         self.declare_parameter('publish_internal_scan', True)
+        self.declare_parameter('tof_min_range', 0.04)
+        self.declare_parameter('tof_max_range', 4.0)
         self.declare_parameter('publish_internal_odom', True)
         self.declare_parameter('auto_follow_path', False)
         self.declare_parameter('follow_speed_mps', 0.65)
         self.declare_parameter('num_beams', 360)
         self.declare_parameter('range_min', 0.08)
         self.declare_parameter('range_max', 8.0)
+        self.declare_parameter('publish_internal_tof', True)
+        self.declare_parameter('tof_down_max_range', 1.36)
+        self.declare_parameter('tof_rear_max_range', 4.0)
 
         self.x = float(self.get_parameter('initial_x').value)
         self.y = float(self.get_parameter('initial_y').value)
@@ -587,6 +593,19 @@ class L1SimBridgeNode(Node):
         self.semantics_pub = self.create_publisher(String, '/br_arena_semantics', latched_qos)
         self.enemy_pub = self.create_publisher(MarkerArray, '/br_enemy_markers', 10)
         self.status_pub = self.create_publisher(String, '/br_climb_status', 10)
+        self.tof_front_link_pub = self.create_publisher(Range, '/tof/front/range', 10)
+        self.tof_mid_link_pub = self.create_publisher(Range, '/tof/mid/range', 10)
+        self.tof_rear_link_pub = self.create_publisher(Range, '/tof/rear/range', 10)
+        self.tof_rear_left_link_pub = self.create_publisher(Range, '/tof/rear_left/range', 10)
+        self.tof_rear_right_link_pub = self.create_publisher(Range, '/tof/rear_right/range', 10)
+
+        self._tof_mounts = [
+         ('tof_front_link',      ( 0.30,  0.00, 0.15), 'down',       self.tof_front_link_pub),
+         ('tof_mid_link',        ( 0.00,  0.00, 0.15), 'down',       self.tof_mid_link_pub),
+         ('tof_rear_link',       (-0.30,  0.00, 0.15), 'down',       self.tof_rear_link_pub),
+         ('tof_rear_left_link',  (-0.35,  0.18, 0.20), 'rear_horiz', self.tof_rear_left_link_pub),
+         ('tof_rear_right_link', (-0.35, -0.18, 0.20), 'rear_horiz', self.tof_rear_right_link_pub),
+        ]
 
         self._external_gz_odom_received = False
         self._gz_odom_ignore_until: float = 0.0
@@ -614,6 +633,7 @@ class L1SimBridgeNode(Node):
         # 20 Hz kinematics + wheel-lift climber + TF timer, 10 Hz LiDAR scan timer
         self.odom_timer = self.create_timer(0.05, self._step_kinematics_and_tf)
         self.scan_timer = self.create_timer(0.10, self._publish_scan)
+        self.tof_timer = self.create_timer( 0.05, self._publish_tof_ranges)
 
         self.get_logger().info(
             f'L1SimBridgeNode started at Start/Retry Zone (Red) ({self.x:.2f}, {self.y:.2f}, z={self.z:.2f}). '
@@ -713,8 +733,6 @@ class L1SimBridgeNode(Node):
         now = self.get_clock().now().to_msg()
         map_frame = str(self.get_parameter('map_frame').value)
         odom_frame = str(self.get_parameter('odom_frame').value)
-        base_frame = str(self.get_parameter('base_frame').value)
-        lidar_frame = str(self.get_parameter('lidar_frame').value)
 
         t_map_odom = TransformStamped()
         t_map_odom.header.stamp = now
@@ -731,7 +749,7 @@ class L1SimBridgeNode(Node):
         #t_base_lidar.transform.translation.z = float(self.get_parameter('lidar_offset_z').value)
         #t_base_lidar.transform.rotation.w = 1.0
 
-        self.static_broadcaster.sendTransform([t_map_odom, t_base_lidar])
+        self.static_broadcaster.sendTransform(t_map_odom)
 
     def _start_wheel_lift_climb(self, target_x: float, target_y: float, target_z: float) -> None:
         """Initiate the 3-stage Fusion 360 wheel-lifting step-climb transition."""
@@ -1301,6 +1319,73 @@ class L1SimBridgeNode(Node):
         scan.range_max = r_max
         scan.ranges = ranges
         self.scan_pub.publish(scan)
+           
+    def _publish_tof_ranges(self) -> None:
+        if not bool(self.get_parameter('publish_internal_tof').value):
+            return
+
+        r_min = float(self.get_parameter('tof_min_range').value)
+        r_max_down = float(self.get_parameter('tof_down_max_range').value)
+        r_max_rear = float(self.get_parameter('tof_rear_max_range').value)
+        now = self.get_clock().now().to_msg()
+
+        cos_y = math.cos(self.yaw)
+        sin_y = math.sin(self.yaw)
+        cos_p = math.cos(self.pitch)
+        sin_p = math.sin(self.pitch)
+
+        # Active wall + enemy robot segments for the 2 rear horizontal ToF rays
+        if self.z < 0.28:
+            active_segs = list(self._ground_segments)
+        elif self.z >= 0.78:
+            active_segs = list(self._l2_segments)
+        else:
+            active_segs = list(self._l1_segments)
+        active_segs.extend(self._active_match_robot_boxes(self.z))
+
+        for frame_id, (ox, oy, oz), mode, pub in self._tof_mounts:
+            # Transform sensor mount from base_link into world (map) coordinates
+            rx = ox * cos_p + oz * sin_p
+            rz = -ox * sin_p + oz * cos_p
+            wx = self.x + rx * cos_y - oy * sin_y
+            wy = self.y + rx * sin_y + oy * cos_y
+            wz = self.z + rz
+
+            if mode == 'down':
+                r_max = r_max_down
+                terrain_z, _, _ = compute_terrain_elevation(wx, wy, self.z)
+                raw_range = (wz - terrain_z) / max(0.25, abs(cos_p))
+            else:
+                # Rear horizontal ToF: sample 3 rays across +-0.20 rad (~23 deg cone) pointing backward
+                r_max = r_max_rear
+                best = float('inf')
+                for da in (-0.20, 0.0, 0.20):
+                    beam_yaw = self.yaw + math.pi + da
+                    dx = math.cos(beam_yaw)
+                    dy = math.sin(beam_yaw)
+                    for seg in active_segs:
+                        hit = ray_segment_intersection(wx, wy, dx, dy, seg, r_max)
+                        if hit is not None and hit < best:
+                            best = hit
+                raw_range = best
+
+            msg = Range()
+            msg.header.stamp = now
+            msg.header.frame_id = frame_id
+            msg.radiation_type = Range.INFRARED
+            msg.field_of_view = 0.47   # ~27 deg VL53L1X FoV
+            msg.min_range = r_min
+            msg.max_range = r_max
+
+            if raw_range > r_max:
+                msg.range = float('inf')
+            elif raw_range < r_min:
+                msg.range = r_min
+            else:
+                msg.range = float(raw_range)
+
+            pub.publish(msg)
+
 
 
 def main(args=None) -> None:
