@@ -288,6 +288,7 @@ def generate_launch_description() -> LaunchDescription:
             params_file_arg,
             world_arg,
             use_gazebo_arg,
+            use_hardware_tof_arg,
             headless_arg,
             use_rviz_arg,
             dual_views_arg,
