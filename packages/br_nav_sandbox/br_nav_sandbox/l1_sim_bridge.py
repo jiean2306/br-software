@@ -44,12 +44,11 @@ except Exception:
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
-from std_msgs.msg import String
+from std_msgs.msg import Bool, String
 from geometry_msgs.msg import PointStamped, TransformStamped, Twist
 from nav_msgs.msg import Odometry, Path
-from sensor_msgs.msg import LaserScan
+from sensor_msgs.msg import Imu, LaserScan, Range
 from visualization_msgs.msg import Marker, MarkerArray
-from sensor_msgs.msg import Range
 import tf2_ros
 
 from br_nav_sandbox.arena_geometry import (
@@ -83,9 +82,9 @@ def mecanum_inverse_kinematics(
     vx: float,
     vy: float,
     wz: float,
-    wheel_radius: float = 0.075,
-    half_length: float = 0.25,
-    half_width: float = 0.25,
+    wheel_radius: float = 0.050,
+    half_length: float = 0.250,
+    half_width: float = 0.226,
 ) -> Tuple[float, float, float, float]:
     """Compute (w_fl, w_fr, w_rl, w_rr) in rad/s from body twist (vx, vy, wz)."""
     if wheel_radius <= 0.0:
@@ -104,9 +103,9 @@ def mecanum_forward_kinematics(
     w_fr: float,
     w_rl: float,
     w_rr: float,
-    wheel_radius: float = 0.075,
-    half_length: float = 0.25,
-    half_width: float = 0.25,
+    wheel_radius: float = 0.050,
+    half_length: float = 0.250,
+    half_width: float = 0.226,
 ) -> Tuple[float, float, float]:
     """Compute body twist (vx, vy, wz) from wheel speeds (w_fl, w_fr, w_rl, w_rr)."""
     k = half_length + half_width
@@ -115,6 +114,15 @@ def mecanum_forward_kinematics(
     vy = r * (-w_fl + w_fr + w_rl - w_rr) / 4.0
     wz = r * (-w_fl + w_fr - w_rl + w_rr) / (4.0 * k)
     return vx, vy, wz
+
+
+def rect_edge_distance(angle_rad: float, half_l: float, half_w: float) -> float:
+    """Return distance from rectangle center to its edge along body-frame ray `angle_rad`."""
+    ca = abs(math.cos(angle_rad))
+    sa = abs(math.sin(angle_rad))
+    dx = (half_l / ca) if ca > 1e-6 else float('inf')
+    dy = (half_w / sa) if sa > 1e-6 else float('inf')
+    return min(dx, dy)
 
 
 def _box_segments(cx: float, cy: float, sx: float, sy: float) -> List[Segment2D]:
@@ -514,7 +522,13 @@ class L1SimBridgeNode(Node):
         self.declare_parameter('initial_yaw', 1.5707963)
         self.declare_parameter('lidar_offset_x', 0.0)
         self.declare_parameter('lidar_offset_y', 0.0)
-        self.declare_parameter('lidar_offset_z', 0.25)
+        self.declare_parameter('lidar_offset_z', 0.18)
+        self.declare_parameter('robot_length_m', 0.692)
+        self.declare_parameter('robot_width_m', 0.540)
+        self.declare_parameter('footprint_padding_m', 0.025)
+        self.declare_parameter('wheel_radius', 0.050)
+        self.declare_parameter('half_length', 0.250)
+        self.declare_parameter('half_width', 0.226)
         self.declare_parameter('publish_internal_scan', True)
         self.declare_parameter('tof_min_range', 0.04)
         self.declare_parameter('tof_max_range', 4.0)
@@ -527,6 +541,12 @@ class L1SimBridgeNode(Node):
         self.declare_parameter('publish_internal_tof', True)
         self.declare_parameter('tof_down_max_range', 1.36)
         self.declare_parameter('tof_rear_max_range', 4.0)
+        # Gyro heading-hold & slew-rate limiter (ported from br_drive/mecanum_drive.py)
+        self.declare_parameter('heading_hold', True)
+        self.declare_parameter('heading_hold_kp', 2.0)
+        self.declare_parameter('heading_hold_max', 0.3)
+        self.declare_parameter('max_linear_accel', 1.5)
+        self.declare_parameter('max_angular_accel', 3.0)
 
         self.x = float(self.get_parameter('initial_x').value)
         self.y = float(self.get_parameter('initial_y').value)
@@ -537,6 +557,15 @@ class L1SimBridgeNode(Node):
         self.vx = 0.0
         self.vy = 0.0
         self.wz = 0.0
+        self._target_vx = 0.0
+        self._target_vy = 0.0
+        self._target_wz = 0.0
+        self._yaw_imu = self.yaw
+        self._imu_last_stamp: Optional[float] = None
+        self._imu_seen_mono: float = 0.0
+        self._hold_ref_yaw: Optional[float] = None
+        self._tof_cliff_stop: bool = False
+        self._tof_rear_stop: bool = False
         self._last_time = self.get_clock().now()
 
         self._l1_segments = build_l1_arena_wall_segments()
@@ -574,6 +603,13 @@ class L1SimBridgeNode(Node):
 
         # Subscriptions & Publishers
         self.cmd_sub = self.create_subscription(Twist, '/cmd_vel', self._cmd_cb, 10)
+        self.imu_sub = self.create_subscription(Imu, '/imu/data', self._imu_cb, 10)
+        self.tof_cliff_sub = self.create_subscription(
+            Bool, '/br_tof_cliff_stop', self._tof_cliff_cb, 10
+        )
+        self.tof_rear_sub = self.create_subscription(
+            Bool, '/br_tof_rear_stop', self._tof_rear_cb, 10
+        )
         self.climb_sub = self.create_subscription(
             String, '/br_climb_command', self._climb_cmd_cb, 10
         )
@@ -751,21 +787,29 @@ class L1SimBridgeNode(Node):
 
         self.static_broadcaster.sendTransform(t_map_odom)
 
+    def _stop_immediately(self) -> None:
+        """Zero both commanded targets and live velocities immediately (bypasses slew limiter)."""
+        self._target_vx = 0.0
+        self._target_vy = 0.0
+        self._target_wz = 0.0
+        self.vx = 0.0
+        self.vy = 0.0
+        self.wz = 0.0
+        self._hold_ref_yaw = None
+
     def _start_wheel_lift_climb(self, target_x: float, target_y: float, target_z: float) -> None:
         """Initiate the 3-stage Fusion 360 wheel-lifting step-climb transition."""
         self._climb_active = True
         self._climb_start_time = self.get_clock().now().nanoseconds * 1e-9
         self._climb_start_pose = (self.x, self.y, self.z)
         self._climb_target_pose = (target_x, target_y, target_z)
-        self.vx = 0.0
-        self.vy = 0.0
-        self.wz = 0.0
+        self._stop_immediately()
 
     def _climb_cmd_cb(self, msg: String) -> None:
         cmd = msg.data.strip().lower()
         if cmd == 'mode_manual':
             self._auto_mode = False
-            self.vx = self.vy = self.wz = 0.0
+            self._stop_immediately()
             self.get_logger().info('Switched to MANUAL Control Mode (Joystick / WASD / Arrows).')
             return
         if cmd == 'mode_auto':
@@ -812,7 +856,7 @@ class L1SimBridgeNode(Node):
             self.x, self.y, self.z = -4.35, -5.15, 0.00
             self.pitch = 0.0
             self.yaw = 1.5707963
-            self.vx = self.vy = self.wz = 0.0
+            self._stop_immediately()
             self._zone_label = 'Start/Retry Zone (Red)'
             self._gz_odom_ignore_until = time.monotonic() + 0.5
             self._sync_gz_robot_pose(self.x, self.y, self.z, 0.0, self.yaw)
@@ -838,9 +882,7 @@ class L1SimBridgeNode(Node):
             self._waypoints = []
             self._wp_index = 0
             if self._auto_mode:
-                self.vx = 0.0
-                self.vy = 0.0
-                self.wz = 0.0
+                self._stop_immediately()
                 self._safety_brake_active = True
             return
         self._safety_brake_active = False
@@ -864,12 +906,25 @@ class L1SimBridgeNode(Node):
             self._wp_index += 1
 
     def _cmd_cb(self, msg: Twist) -> None:
-        wheels = mecanum_inverse_kinematics(
-            float(msg.linear.x),
-            float(msg.linear.y),
-            float(msg.angular.z),
-        )
-        self.vx, self.vy, self.wz = mecanum_forward_kinematics(*wheels)
+        self._target_vx = float(msg.linear.x)
+        self._target_vy = float(msg.linear.y)
+        self._target_wz = float(msg.angular.z)
+
+    def _imu_cb(self, msg: Imu) -> None:
+        """Integrate gyro angular_velocity.z for heading-hold (ported from mecanum_drive.py)."""
+        t = float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
+        if self._imu_last_stamp is not None and 0.0 < (t - self._imu_last_stamp) < 0.2:
+            self._yaw_imu = wrap_angle(
+                self._yaw_imu + float(msg.angular_velocity.z) * (t - self._imu_last_stamp)
+            )
+        self._imu_last_stamp = t
+        self._imu_seen_mono = time.monotonic()
+
+    def _tof_cliff_cb(self, msg: Bool) -> None:
+        self._tof_cliff_stop = bool(msg.data)
+
+    def _tof_rear_cb(self, msg: Bool) -> None:
+        self._tof_rear_stop = bool(msg.data)
 
     def _sync_gz_robot_pose(self, x: float, y: float, z: float, pitch: float, yaw: float) -> None:
         """Non-blocking pose teleport to Gazebo Harmonic `br_robot` during/after Wheel-Lift Climb."""
@@ -1030,15 +1085,13 @@ class L1SimBridgeNode(Node):
 
     def _update_path_follower(self) -> None:
         """
-        Decoupled holonomic mecanum path follower with proportional yaw alignment
-        and directional forward-cone LiDAR emergency safety brake.
+        Decoupled holonomic mecanum path follower with proportional yaw alignment,
+        rectangular LiDAR safety shield, and ToF drop-off/rear emergency brake.
         """
         if not self._auto_mode or not self._waypoints or self._climb_active:
             return
         if self._wp_index >= len(self._waypoints):
-            self.vx = 0.0
-            self.vy = 0.0
-            self.wz = 0.0
+            self._stop_immediately()
             return
 
         tx, ty = self._waypoints[self._wp_index]
@@ -1056,19 +1109,25 @@ class L1SimBridgeNode(Node):
         if dist < 0.05 and self._wp_index == len(self._waypoints) - 1:
             self._wp_index = len(self._waypoints)
             self._safety_brake_active = False
-            self.vx = 0.0
-            self.vy = 0.0
-            self.wz = 0.0
+            self._stop_immediately()
             return
 
-        # Directional LiDAR safety shield: brake ONLY if an obstacle is <0.38m ahead along motion vector
+        # Rectangular LiDAR safety shield + ToF cliff/rear emergency brake
         move_dir_body = wrap_angle(math.atan2(dy, dx) - self.yaw)
+        pad = float(self.get_parameter('footprint_padding_m').value)
+        half_l = 0.5 * float(self.get_parameter('robot_length_m').value) + pad
+        half_w = 0.5 * float(self.get_parameter('robot_width_m').value) + pad
+        brake_dist = rect_edge_distance(move_dir_body, half_l, half_w) + 0.05
         fwd_clearance = self._directional_lidar_clearance(move_dir_body, half_cone_rad=0.72)
-        if fwd_clearance < 0.38:
+
+        moving_backward = math.cos(move_dir_body) < -0.25
+        if (
+            fwd_clearance < brake_dist
+            or self._tof_cliff_stop
+            or (self._tof_rear_stop and moving_backward)
+        ):
             self._safety_brake_active = True
-            self.vx = 0.0
-            self.vy = 0.0
-            self.wz = 0.0
+            self._stop_immediately()
             return
         self._safety_brake_active = False
 
@@ -1086,8 +1145,72 @@ class L1SimBridgeNode(Node):
         body_vx = world_vx * cos_y + world_vy * sin_y
         body_vy = -world_vx * sin_y + world_vy * cos_y
 
-        wheels = mecanum_inverse_kinematics(body_vx, body_vy, desired_wz)
-        self.vx, self.vy, self.wz = mecanum_forward_kinematics(*wheels)
+        self._target_vx = body_vx
+        self._target_vy = body_vy
+        self._target_wz = desired_wz
+
+    def _apply_heading_hold_and_slew(self, dt: float) -> None:
+        """Close gyro heading-hold loop when driving straight + clamp linear/angular acceleration."""
+        tvx, tvy, twz = self._target_vx, self._target_vy, self._target_wz
+
+        # Instant ToF safety interlock for manual & auto teleop
+        if self._tof_cliff_stop and math.hypot(tvx, tvy) > 0.01:
+            self._safety_brake_active = True
+            self._stop_immediately()
+            return
+        if not self._auto_mode:
+            self._safety_brake_active = False
+        if self._tof_rear_stop and tvx < -0.01:
+            tvx = 0.0
+
+        # 1. Gyro heading-hold when translating straight (no intentional turn commanded)
+        imu_fresh = (time.monotonic() - self._imu_seen_mono) < 0.5
+        if (
+            bool(self.get_parameter('heading_hold').value)
+            and abs(twz) < 0.02
+            and math.hypot(tvx, tvy) > 0.05
+        ):
+            # Use gyro-integrated yaw when /imu/data is live; fall back to sim yaw otherwise
+            cur_yaw = self._yaw_imu if imu_fresh else self.yaw
+            if self._hold_ref_yaw is None:
+                self._hold_ref_yaw = cur_yaw
+            kp = float(self.get_parameter('heading_hold_kp').value)
+            hmax = float(self.get_parameter('heading_hold_max').value)
+            yaw_err = wrap_angle(self._hold_ref_yaw - cur_yaw)
+            twz += max(-hmax, min(hmax, kp * yaw_err))
+        else:
+            self._hold_ref_yaw = None
+
+        # 2. Acceleration slew-rate limiter (prevents wheel slip / jerky starts on ramp)
+        a_lin = float(self.get_parameter('max_linear_accel').value) * dt
+        a_ang = float(self.get_parameter('max_angular_accel').value) * dt
+
+        dvx = tvx - self.vx
+        dvy = tvy - self.vy
+        dlin = math.hypot(dvx, dvy)
+        if dlin > a_lin and dlin > 1e-9:
+            scale = a_lin / dlin
+            dvx *= scale
+            dvy *= scale
+        dwz = max(-a_ang, min(a_ang, twz - self.wz))
+
+        r = float(self.get_parameter('wheel_radius').value)
+        hl = float(self.get_parameter('half_length').value)
+        hw = float(self.get_parameter('half_width').value)
+        wheels = mecanum_inverse_kinematics(
+            self.vx + dvx,
+            self.vy + dvy,
+            self.wz + dwz,
+            wheel_radius=r,
+            half_length=hl,
+            half_width=hw,
+        )
+        self.vx, self.vy, self.wz = mecanum_forward_kinematics(
+            *wheels,
+            wheel_radius=r,
+            half_length=hl,
+            half_width=hw,
+        )
 
     def _step_kinematics_and_tf(self) -> None:
         now = self.get_clock().now()
@@ -1097,6 +1220,8 @@ class L1SimBridgeNode(Node):
 
         if not self._update_wheel_lift_state_machine(now_sec):
             self._update_path_follower()
+            if 0.0 < dt < 1.0:
+                self._apply_heading_hold_and_slew(dt)
 
             if (not self._external_gz_odom_received or self._auto_mode) and 0.0 < dt < 1.0:
                 cos_y = math.cos(self.yaw)
