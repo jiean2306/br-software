@@ -50,6 +50,7 @@ from br_nav_sandbox.traversability_costmap import (
     COST_LETHAL,
     COST_UNKNOWN,
     cost100_to_cost254,
+    derive_rectangular_radii,
 )
 
 
@@ -72,6 +73,11 @@ def quaternion_from_yaw(yaw: float) -> Tuple[float, float, float, float]:
     return (0.0, 0.0, math.sin(half), math.cos(half))
 
 
+def yaw_from_quaternion(qx: float, qy: float, qz: float, qw: float) -> float:
+    """Extract planar yaw angle (radians) from quaternion (x, y, z, w)."""
+    return math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+
+
 class CostAwareAStarPlanner:
     """
     Pure-Python 8-connected cost-aware A* path planner with optional LOS shortcut
@@ -89,6 +95,10 @@ class CostAwareAStarPlanner:
         resample_spacing_m: float = 0.15,
         snap_inscribed_endpoints: bool = False,
         snap_radius_cells: int = 8,
+        robot_length_m: Optional[float] = None,
+        robot_width_m: Optional[float] = None,
+        footprint_padding_m: float = 0.0,
+        cost_scaling_factor: float = 5.0,
     ) -> None:
         self.allow_diagonal = bool(allow_diagonal)
         self.cost_penalty_weight = float(cost_penalty_weight)
@@ -99,6 +109,30 @@ class CostAwareAStarPlanner:
         self.resample_spacing_m = float(resample_spacing_m)
         self.snap_inscribed_endpoints = bool(snap_inscribed_endpoints)
         self.snap_radius_cells = int(snap_radius_cells)
+
+        # Option B: Derived inner/outer circles + exact oriented-rectangle check in ambiguous band
+        self._use_rect_check = (
+            robot_length_m is not None
+            and robot_width_m is not None
+            and float(robot_length_m) > 0.0
+            and float(robot_width_m) > 0.0
+        )
+        self._footprint_cache: Dict[Tuple[float, int], List[Tuple[int, int]]] = {}
+        if self._use_rect_check:
+            self._half_l = 0.5 * float(robot_length_m) + float(footprint_padding_m)
+            self._half_w = 0.5 * float(robot_width_m) + float(footprint_padding_m)
+            r_in, r_circ = derive_rectangular_radii(
+                float(robot_length_m), float(robot_width_m), float(footprint_padding_m)
+            )
+            raw_c_circ = int(
+                math.floor(252.0 * math.exp(-float(cost_scaling_factor) * (r_circ - r_in)))
+            )
+            # Subtract 4 to absorb OccupancyGrid 100 <-> 254 integer rounding slack
+            self._circumscribed_cost_254 = max(1, raw_c_circ - 4)
+        else:
+            self._half_l = 0.0
+            self._half_w = 0.0
+            self._circumscribed_cost_254 = COST_INSCRIBED
 
     @staticmethod
     def world_to_cell(
@@ -140,6 +174,75 @@ class CostAwareAStarPlanner:
             return self.unknown_traversal_cost_254
         return max(0, min(252, cost_254))
 
+    def _get_footprint_offsets(self, resolution: float, yaw: float) -> List[Tuple[int, int]]:
+        """Return cached (dcx, dcy) offsets inside the rotated (L+2p) x (W+2p) box, outer cells first."""
+        yaw_deg = int(round(math.degrees(yaw) / 5.0) * 5) % 180
+        key = (round(resolution, 5), yaw_deg)
+        cached = self._footprint_cache.get(key)
+        if cached is not None:
+            return cached
+
+        rad = math.radians(yaw_deg)
+        cos_y = math.cos(rad)
+        sin_y = math.sin(rad)
+        r_cells = int(math.ceil(math.hypot(self._half_l, self._half_w) / resolution))
+
+        offsets: List[Tuple[float, int, int]] = []
+        for dcy in range(-r_cells, r_cells + 1):
+            wy = dcy * resolution
+            for dcx in range(-r_cells, r_cells + 1):
+                wx = dcx * resolution
+                # Rotate world offset into robot body frame (by -yaw)
+                lx = wx * cos_y + wy * sin_y
+                ly = -wx * sin_y + wy * cos_y
+                if abs(lx) <= self._half_l + 1e-9 and abs(ly) <= self._half_w + 1e-9:
+                    offsets.append((wx * wx + wy * wy, dcx, dcy))
+
+        # Check farthest corners first so colliding poses fail early
+        offsets.sort(reverse=True)
+        result = [(dcx, dcy) for _, dcx, dcy in offsets]
+        self._footprint_cache[key] = result
+        return result
+
+    def _is_oriented_footprint_clear(
+        self,
+        cx: int,
+        cy: int,
+        yaw: float,
+        costmap_254: List[int],
+        width: int,
+        height: int,
+        resolution: float,
+    ) -> bool:
+        """Return True iff no cell inside the rotated L x W box at (cx, cy, yaw) is COST_LETHAL."""
+        for dcx, dcy in self._get_footprint_offsets(resolution, yaw):
+            nx, ny = cx + dcx, cy + dcy
+            if not (0 <= nx < width and 0 <= ny < height):
+                return False
+            if costmap_254[ny * width + nx] == COST_LETHAL:
+                return False
+        return True
+
+    def is_pose_traversable(
+        self,
+        cell: Tuple[int, int],
+        yaw: float,
+        costmap_254: List[int],
+        width: int,
+        height: int,
+        resolution: float,
+    ) -> bool:
+        """Two-stage Option B check: O(1) circle filter + exact rotated box in ambiguous band."""
+        cx, cy = cell
+        c = costmap_254[cy * width + cx]
+        if not self.is_cell_traversable(c):
+            return False
+        if not self._use_rect_check:
+            return True
+        if c == COST_UNKNOWN or c < 0 or c < self._circumscribed_cost_254:
+            return True  # d > r_circumscribed -> guaranteed safe at EVERY heading
+        return self._is_oriented_footprint_clear(cx, cy, yaw, costmap_254, width, height, resolution)
+
     def find_nearest_traversable_cell(
         self,
         seed: Tuple[int, int],
@@ -147,12 +250,20 @@ class CostAwareAStarPlanner:
         width: int,
         height: int,
         max_radius: int,
+        resolution: Optional[float] = None,
+        yaw: Optional[float] = None,
     ) -> Optional[Tuple[int, int]]:
         """BFS outward from `seed` up to `max_radius` cells to find the nearest traversable cell."""
         sx, sy = seed
         if not (0 <= sx < width and 0 <= sy < height):
             return None
-        if self.is_cell_traversable(costmap_254[sy * width + sx]):
+
+        def cell_ok(cell: Tuple[int, int]) -> bool:
+            if self._use_rect_check and resolution is not None and yaw is not None:
+                return self.is_pose_traversable(cell, yaw, costmap_254, width, height, resolution)
+            return self.is_cell_traversable(costmap_254[cell[1] * width + cell[0]])
+
+        if cell_ok(seed):
             return seed
 
         q: deque[Tuple[int, int]] = deque([(sx, sy)])
@@ -170,7 +281,7 @@ class CostAwareAStarPlanner:
                 if d2 > max_radius * max_radius:
                     continue
                 visited.add((nx, ny))
-                if self.is_cell_traversable(costmap_254[ny * width + nx]):
+                if cell_ok((nx, ny)):
                     if d2 < best_dist2:
                         best_dist2 = d2
                         best_cell = (nx, ny)
@@ -187,8 +298,10 @@ class CostAwareAStarPlanner:
         width: int,
         height: int,
         max_los_cost: int,
+        resolution: Optional[float] = None,
     ) -> bool:
         """Check whether Bresenham line from a to b stays strictly traversable and low-cost."""
+        seg_yaw = math.atan2(b[1] - a[1], b[0] - a[0])
         ray = bresenham_line(a[0], a[1], b[0], b[1])
         for cx, cy in ray:
             if not (0 <= cx < width and 0 <= cy < height):
@@ -198,6 +311,15 @@ class CostAwareAStarPlanner:
                 return False
             if self.effective_cell_cost_254(c) > max_los_cost:
                 return False
+            if (
+                self._use_rect_check
+                and resolution is not None
+                and self._circumscribed_cost_254 <= c < COST_INSCRIBED
+            ):
+                if not self._is_oriented_footprint_clear(
+                    cx, cy, seg_yaw, costmap_254, width, height, resolution
+                ):
+                    return False
         return True
 
     def smooth_path_los(
@@ -206,6 +328,7 @@ class CostAwareAStarPlanner:
         costmap_254: List[int],
         width: int,
         height: int,
+        resolution: Optional[float] = None,
     ) -> List[Tuple[int, int]]:
         """
         Theta*-style greedy Line-of-Sight shortcutting: collapses 45-degree staircase
@@ -238,6 +361,7 @@ class CostAwareAStarPlanner:
                     width,
                     height,
                     max_los_cost=min(self.max_allowed_cost_254, seg_max_cost + 8),
+                    resolution=resolution,
                 ):
                     best_j = j
             smoothed.append(raw_cells[best_j])
@@ -272,6 +396,7 @@ class CostAwareAStarPlanner:
         origin_y: float,
         start_world: Tuple[float, float],
         goal_world: Tuple[float, float],
+        start_yaw: Optional[float] = None,
     ) -> AStarResult:
         """Run cost-aware A* on a canonical [0..254] (255=unknown) flat costmap array."""
         start_cell = self.world_to_cell(
@@ -289,6 +414,7 @@ class CostAwareAStarPlanner:
             origin_y=origin_y,
             start_cell=start_cell,
             goal_cell=goal_cell,
+            start_yaw=start_yaw,
         )
 
     def plan_on_occupancy_grid_100(
@@ -301,6 +427,7 @@ class CostAwareAStarPlanner:
         origin_y: float,
         start_world: Tuple[float, float],
         goal_world: Tuple[float, float],
+        start_yaw: Optional[float] = None,
     ) -> AStarResult:
         """Run cost-aware A* on a ROS 2 OccupancyGrid [-1..100] costmap array."""
         costmap_254 = [cost100_to_cost254(c) for c in grid_100]
@@ -313,6 +440,7 @@ class CostAwareAStarPlanner:
             origin_y=origin_y,
             start_world=start_world,
             goal_world=goal_world,
+            start_yaw=start_yaw,
         )
 
     def plan_cells(
@@ -325,6 +453,7 @@ class CostAwareAStarPlanner:
         origin_y: float,
         start_cell: Tuple[int, int],
         goal_cell: Tuple[int, int],
+        start_yaw: Optional[float] = None,
     ) -> AStarResult:
         """Core A* graph search between integer grid cells `start_cell` and `goal_cell`."""
         def in_bounds(c: Tuple[int, int]) -> bool:
@@ -338,16 +467,28 @@ class CostAwareAStarPlanner:
         if not in_bounds(goal_cell):
             return AStarResult(False, [], [], [], float('inf'), 'Goal pose is outside costmap bounds')
 
+        heading_yaw = (
+            float(start_yaw)
+            if start_yaw is not None
+            else math.atan2(goal_cell[1] - start_cell[1], goal_cell[0] - start_cell[0])
+        )
+
         snap_note = ''
-        if not self.is_cell_traversable(cell_cost(start_cell)):
+        if not self.is_pose_traversable(start_cell, heading_yaw, costmap_254, width, height, resolution):
             if self.snap_inscribed_endpoints:
                 snapped = self.find_nearest_traversable_cell(
-                    start_cell, costmap_254, width, height, max_radius=self.snap_radius_cells
+                    start_cell,
+                    costmap_254,
+                    width,
+                    height,
+                    max_radius=self.snap_radius_cells,
+                    resolution=resolution,
+                    yaw=heading_yaw,
                 )
                 if snapped is not None:
                     start_cell = snapped
                     snap_note += ' (start snapped out of wall margin)'
-            if not self.is_cell_traversable(cell_cost(start_cell)):
+            if not self.is_pose_traversable(start_cell, heading_yaw, costmap_254, width, height, resolution):
                 return AStarResult(
                     False,
                     [],
@@ -360,7 +501,13 @@ class CostAwareAStarPlanner:
         if not self.is_cell_traversable(cell_cost(goal_cell)):
             if self.snap_inscribed_endpoints and cell_cost(goal_cell) == COST_INSCRIBED:
                 snapped = self.find_nearest_traversable_cell(
-                    goal_cell, costmap_254, width, height, max_radius=self.snap_radius_cells
+                    goal_cell,
+                    costmap_254,
+                    width,
+                    height,
+                    max_radius=self.snap_radius_cells,
+                    resolution=resolution,
+                    yaw=heading_yaw,
                 )
                 if snapped is not None:
                     goal_cell = snapped
@@ -409,7 +556,9 @@ class CostAwareAStarPlanner:
                 raw_cells.reverse()
 
                 if self.smooth_path:
-                    corner_cells = self.smooth_path_los(raw_cells, costmap_254, width, height)
+                    corner_cells = self.smooth_path_los(
+                        raw_cells, costmap_254, width, height, resolution=resolution
+                    )
                     corner_world = [
                         self.cell_to_world(cx, cy, origin_x, origin_y, resolution)
                         for cx, cy in corner_cells
@@ -442,7 +591,10 @@ class CostAwareAStarPlanner:
                     continue
 
                 nxt_raw_cost = cell_cost(nxt)
-                if not self.is_cell_traversable(nxt_raw_cost):
+                step_yaw = math.atan2(dy, dx)
+                if not self.is_pose_traversable(
+                    nxt, step_yaw, costmap_254, width, height, resolution
+                ):
                     continue
 
                 if dx != 0 and dy != 0:
@@ -492,7 +644,10 @@ class AStarPathfinderNode(Node):
         self.declare_parameter('inflation_radius', 0.80)
         self.declare_parameter('cost_scaling_factor', 5.0)
         self.declare_parameter('grid_resolution', 0.05)
-        self.declare_parameter('inscribed_radius', 0.35)
+        self.declare_parameter('inscribed_radius', 0.295)
+        self.declare_parameter('robot_length_m', 0.692)
+        self.declare_parameter('robot_width_m', 0.540)
+        self.declare_parameter('footprint_padding_m', 0.025)
         self.declare_parameter('cost_penalty_weight', 4.0)
         self.declare_parameter('allow_diagonal', True)
         self.declare_parameter('allow_unknown', True)
@@ -508,6 +663,7 @@ class AStarPathfinderNode(Node):
 
         self._costmap_msg: Optional[OccupancyGrid] = None
         self._latest_odom_pose: Optional[Tuple[float, float]] = None
+        self._latest_odom_yaw: float = 0.0
         self._active_goal_xy: Optional[Tuple[float, float]] = None
         self._demo_planned: bool = False
         self._last_replan_sec: float = 0.0
@@ -552,6 +708,10 @@ class AStarPathfinderNode(Node):
             allow_unknown=bool(self.get_parameter('allow_unknown').value),
             smooth_path=bool(self.get_parameter('smooth_path').value),
             snap_inscribed_endpoints=bool(self.get_parameter('snap_inscribed_endpoints').value),
+            robot_length_m=float(self.get_parameter('robot_length_m').value),
+            robot_width_m=float(self.get_parameter('robot_width_m').value),
+            footprint_padding_m=float(self.get_parameter('footprint_padding_m').value),
+            cost_scaling_factor=float(self.get_parameter('cost_scaling_factor').value),
         )
 
     def _odom_cb(self, msg: Odometry) -> None:
@@ -559,27 +719,38 @@ class AStarPathfinderNode(Node):
             float(msg.pose.pose.position.x),
             float(msg.pose.pose.position.y),
         )
+        q = msg.pose.pose.orientation
+        self._latest_odom_yaw = yaw_from_quaternion(
+            float(q.x), float(q.y), float(q.z), float(q.w)
+        )
 
-    def _get_start_xy(self) -> Tuple[float, float]:
+    def _get_start_pose(self) -> Tuple[float, float, float]:
         map_frame = str(self.get_parameter('map_frame').value)
         base_frame = str(self.get_parameter('base_frame').value)
         try:
             tf_msg: TransformStamped = self.tf_buffer.lookup_transform(
                 map_frame, base_frame, rclpy.time.Time()
             )
+            q = tf_msg.transform.rotation
             return (
                 float(tf_msg.transform.translation.x),
                 float(tf_msg.transform.translation.y),
+                yaw_from_quaternion(float(q.x), float(q.y), float(q.z), float(q.w)),
             )
         except Exception:
             pass
 
         if self._latest_odom_pose is not None:
-            return self._latest_odom_pose
+            return (
+                self._latest_odom_pose[0],
+                self._latest_odom_pose[1],
+                self._latest_odom_yaw,
+            )
 
         return (
             float(self.get_parameter('default_start_x').value),
             float(self.get_parameter('default_start_y').value),
+            0.0,
         )
 
     def _costmap_cb(self, msg: OccupancyGrid) -> None:
@@ -612,7 +783,8 @@ class AStarPathfinderNode(Node):
             return
 
         grid = self._costmap_msg
-        start_xy = self._get_start_xy()
+        sx, sy, start_yaw = self._get_start_pose()
+        start_xy = (sx, sy)
         goal_xy = (goal_x, goal_y)
 
         planner = self._build_planner()
@@ -625,6 +797,7 @@ class AStarPathfinderNode(Node):
             origin_y=float(grid.info.origin.position.y),
             start_world=start_xy,
             goal_world=goal_xy,
+            start_yaw=start_yaw,
         )
 
         self._publish_explored_markers(grid, result, start_xy, goal_xy)
