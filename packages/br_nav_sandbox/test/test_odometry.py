@@ -25,6 +25,7 @@ from br_nav_sandbox.odometry import (
     STANDARD_GRAVITY,
     EncoderConfig,
     ImuEncoderOdometryEstimator,
+    Mecanum,
     calibrate_mpu6050_bias,
     mecanum_forward_kinematics,
     parse_mpu6050_raw_block,
@@ -164,6 +165,77 @@ class TestMPU6050AndOdometry(unittest.TestCase):
         for i in range(40):
             est.update_imu(MPU6050Sample(i * 0.02, ax, 0.0, az, 0.0, 0.0, 0.0))
         self.assertAlmostEqual(est.state.pitch, ramp_pitch_rad, places=2)
+
+    def test_loaded_wheel_kinematics_and_tof_airborne_guard(self) -> None:
+        """Step 2.1: Front-wheel lift ignores spinning front wheels; >=2 ToFs airborne pauses (x,y)."""
+        kin = Mecanum(radius=0.050, lx=0.250, ly=0.226)
+        # Front wheels spinning wildly at 50 rad/s while lifted; rear wheels driving at 10 rad/s (0.50 m/s)
+        vx, vy, wz = kin.forward((50.0, -40.0, 10.0, 10.0), loaded=(False, False, True, True))
+        self.assertAlmostEqual(vx, 0.50, places=5)
+        self.assertAlmostEqual(wz, 0.0, places=5)
+
+        est = ImuEncoderOdometryEstimator(
+            encoder_config=EncoderConfig(wheel_radius=0.050, half_length=0.250, half_width=0.226),
+            nominal_tof_height_m=0.15,
+            tof_lift_margin_m=0.05,
+        )
+        # Stage 1 climb: front ToF sees 0.35 m (lifted), mid & rear grounded at 0.15 m
+        est.update_tof('front', 0.35, timestamp_s=1.0)
+        est.update_tof('mid', 0.15, timestamp_s=1.0)
+        est.update_tof('rear', 0.15, timestamp_s=1.0)
+        est.update_encoders_from_speeds((50.0, -40.0, 10.0, 10.0), timestamp_s=1.0)
+        st1 = est.step(1.0)
+        self.assertEqual(st1.loaded_wheels, (False, False, True, True))
+        self.assertFalse(st1.airborne)
+        self.assertAlmostEqual(st1.vx, 0.50, places=4)
+
+        # Stage 2 airborne: front + mid ToFs both lifted (> 0.20 m) -> pause planar (x, y) integration
+        x_before = st1.x
+        est.update_tof('front', 0.45, timestamp_s=1.1)
+        est.update_tof('mid', 0.45, timestamp_s=1.1)
+        est.update_tof('rear', 0.15, timestamp_s=1.1)
+        est.update_encoders_from_speeds((20.0, 20.0, 20.0, 20.0), timestamp_s=1.1)
+        st2 = est.step(1.1)
+        self.assertTrue(st2.airborne)
+        self.assertEqual(st2.fusion_source, 'airborne_tof_paused')
+        self.assertAlmostEqual(st2.x, x_before, places=9)
+        self.assertAlmostEqual(st2.vx, 0.0, places=9)
+
+    def test_encoder_vs_imu_slip_detection_and_damping(self) -> None:
+        """Step 2.1: Flag slip_detected and damp linear velocity when |wz_enc - wz_imu| > 0.25 rad/s."""
+        est = ImuEncoderOdometryEstimator(
+            encoder_config=EncoderConfig(wheel_radius=0.050, half_length=0.250, half_width=0.226),
+            slip_wz_threshold_rad_s=0.25,
+            slip_linear_damping=0.5,
+        )
+        # Encoders report pure forward vx=0.50 m/s (wz_enc=0), while IMU reports 0.60 rad/s spin -> SLIP!
+        est.update_imu(MPU6050Sample(1.0, 0.0, 0.0, STANDARD_GRAVITY, 0.0, 0.0, 0.60))
+        est.update_encoders_from_speeds((10.0, 10.0, 10.0, 10.0), timestamp_s=1.0)
+        st = est.step(1.0)
+        self.assertTrue(st.slip_detected)
+        self.assertAlmostEqual(st.wz_diff, 0.60, places=5)
+        self.assertAlmostEqual(st.vx, 0.25, places=5)  # 0.50 * 0.5 damping
+
+    def test_ramp_elevation_z_confirmation(self) -> None:
+        """Step 2.1: Driving forward while pitched nose-up increases z smoothly toward Level 1."""
+        est = ImuEncoderOdometryEstimator(
+            encoder_config=EncoderConfig(wheel_radius=0.050, half_length=0.250, half_width=0.226),
+            complementary_alpha=0.50,
+        )
+        ramp_pitch = 0.17  # ~9.7 deg ramp slope (nose up)
+        ax = -STANDARD_GRAVITY * math.sin(ramp_pitch)
+        az = STANDARD_GRAVITY * math.cos(ramp_pitch)
+        # Warm up pitch estimate and drive forward at 0.50 m/s for 2.0 s (~1.0 m along ramp -> +0.17 m z)
+        for i in range(1, 26):
+            t = i * 0.08
+            est.update_imu(MPU6050Sample(t, ax, 0.0, az, 0.0, 0.0, 0.0))
+            est.update_tof('front', 0.15, timestamp_s=t)
+            est.update_tof('mid', 0.15, timestamp_s=t)
+            est.update_tof('rear', 0.15, timestamp_s=t)
+            est.update_encoders_from_speeds((10.0, 10.0, 10.0, 10.0), timestamp_s=t)
+            st = est.step(t)
+        self.assertGreater(st.z, 0.12)
+        self.assertEqual(st.fusion_source, 'imu+encoder+tof')
 
 
 if __name__ == '__main__':
