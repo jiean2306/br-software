@@ -117,31 +117,31 @@
     <origin xyz="-0.35 -0.18 0.20" rpy="0.0 0.0 3.1415927"/>
   </joint>
 
-<!-- BMI088 IMU (accelerometer + gyroscope) -->
-<link name= "BMI088_link">
-  <visual>
-    <origin xyz= "0 0 0" rpy="0 0 0"/>
-    <geometry><box size= "0.022 0.014 0.0016></geometry>
-    <material name= "br_cyan"/>
-  </visual>
-</link>
-<joint name="BMI088_joint" type="fixed">
-  <parent link="base_link/>
-  <child link= "BM1088_link"/>
-  <origin xyz= "0.0 0.0 0.0" rpy= "0.0 0.0 0.0"/>
-</joint>
+  <!-- Bosch BMI088 IMU (6-DOF accel + gyro, low center on main chassis) — TODO: measure xyz -->
+  <link name="imu_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.022 0.014 0.002"/></geometry>
+      <material name="br_cyan"/>
+    </visual>
+  </link>
+  <joint name="imu_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="imu_link"/>
+    <origin xyz="0.00 0.00 0.12" rpy="0.0 0.0 0.0"/>
+  </joint>
 
-<!-- Mag IMU (MMC5983MA magnetometer) -->
-<link name= "Mag_link">
-  <visual>
-    <origin xyz= "0 0 0" rpy="0 0 0"/>
-    <geometry><box size= "0.003 0.003 0.001></geometry>
-    <material name= "br_cyan"/>
-  </visual>
-</link>
-<joint name="Mag_joint" type="fixed">
-  <parent link="base_link/>
-  <child link= "Mag_link"/>
-  <origin xyz= "0.0 0.0 0.0" rpy= "0.0 0.0 0.0"/>
-</joint>
+  <!-- MMC5983MA Magnetometer (high on non-magnetic mast/top deck) — TODO: measure xyz -->
+  <link name="mag_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.015 0.015 0.003"/></geometry>
+      <material name="br_cyan"/>
+    </visual>
+  </link>
+  <joint name="mag_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="mag_link"/>
+    <origin xyz="0.00 0.00 0.60" rpy="0.0 0.0 0.0"/>
+  </joint>
 </robot>
