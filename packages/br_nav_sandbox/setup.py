@@ -43,6 +43,7 @@ setup(
             'odometry = br_nav_sandbox.odometry:main',
             'tof_mux_driver = br_nav_sandbox.tof_mux_driver:main',
             'tof_hazard_monitor = br_nav_sandbox.tof_hazard_monitor:main',
+            'bmi088_mag_driver = br_nav_sandbox.bmi088_mag_driver:main',
         ],
     },
 )
