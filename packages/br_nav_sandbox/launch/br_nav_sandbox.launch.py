@@ -130,7 +130,6 @@ def generate_launch_description() -> LaunchDescription:
         'inflation_radius': inflation_radius,
         'cost_scaling_factor': cost_scaling_factor,
         'grid_resolution': grid_resolution,
-        'inscribed_radius': inscribed_radius,
     }
 
     gz_gui_cmd = ExecuteProcess(
