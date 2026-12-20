@@ -35,12 +35,14 @@ import struct
 import time
 from typing import Dict, List, Optional, Sequence, Tuple
 
+import numpy as np
+
 try:
     import rclpy
     from rclpy.node import Node
     from geometry_msgs.msg import TransformStamped
     from nav_msgs.msg import Odometry
-    from sensor_msgs.msg import Imu, JointState
+    from sensor_msgs.msg import Imu, JointState, Range
     from std_msgs.msg import Float32MultiArray, Int64MultiArray, String
     import tf2_ros
 
@@ -52,6 +54,7 @@ except ImportError:
     Odometry = None
     Imu = None
     JointState = None
+    Range = None
     Float32MultiArray = None
     Int64MultiArray = None
     String = None
@@ -320,9 +323,9 @@ class MPU6050I2CReader:
 class EncoderConfig:
     """Geometry and encoder parameters for a 4-wheel X-mecanum chassis [FL, FR, RL, RR]."""
 
-    wheel_radius: float = 0.075
-    half_length: float = 0.25
-    half_width: float = 0.25
+    wheel_radius: float = 0.050
+    half_length: float = 0.250
+    half_width: float = 0.226
     wheel_signs: Tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0)
     ticks_per_rev: float = 4096.0
     odom_linear_scale: float = 1.0
@@ -338,27 +341,73 @@ class EncoderConfig:
             raise ValueError('wheel_signs must have length 4 [FL, FR, RL, RR]')
 
 
+class Mecanum:
+    """
+    4-wheel X-mecanum kinematics supporting partial wheel contact (ported from
+    br-ros2-drive-stairs/br_common/kinematics.py).
+    """
+
+    def __init__(
+        self,
+        radius: float,
+        lx: float,
+        ly: float,
+        sign: Sequence[float] = (1.0, 1.0, 1.0, 1.0),
+    ) -> None:
+        self.r = float(radius)
+        self.k = float(lx) + float(ly)
+        self.sign = np.asarray(sign, dtype=float)
+        k = self.k
+        # rows: FL, FR, RL, RR ; columns: vx, vy, wz
+        self.M = np.array(
+            [
+                [1.0, -1.0, -k],
+                [1.0, 1.0, k],
+                [1.0, 1.0, -k],
+                [1.0, -1.0, k],
+            ],
+            dtype=float,
+        )
+
+    def inverse(self, vx: float, vy: float, wz: float) -> np.ndarray:
+        """Body twist -> 4 wheel speeds (rad/s), motor sign applied."""
+        w = self.M @ np.array([vx, vy, wz], dtype=float) / self.r
+        return w * self.sign
+
+    def forward(
+        self,
+        w: Sequence[float],
+        loaded: Optional[Sequence[bool]] = None,
+    ) -> Tuple[float, float, float]:
+        """4 wheel speeds (rad/s, motor sign applied) -> body twist (vx, vy, wz).
+
+        `loaded` is an optional boolean mask [FL, FR, RL, RR]: only wheels carrying
+        weight can push the robot. With fewer than 3 independent loaded wheels the
+        minimum-norm least-squares solution is returned (e.g. front wheels lifted
+        during Stage 1 climb uses only RL & RR).
+        """
+        w_arr = np.asarray(w, dtype=float) * self.sign
+        mask = np.ones(4, dtype=bool) if loaded is None else np.asarray(loaded, dtype=bool)
+        if not mask.any():
+            return 0.0, 0.0, 0.0
+        sol, *_ = np.linalg.lstsq(self.M[mask], w_arr[mask] * self.r, rcond=None)
+        return float(sol[0]), float(sol[1]), float(sol[2])
+
+
 def mecanum_forward_kinematics(
     w_fl: float,
     w_fr: float,
     w_rl: float,
     w_rr: float,
-    wheel_radius: float = 0.075,
-    half_length: float = 0.25,
-    half_width: float = 0.25,
+    wheel_radius: float = 0.050,
+    half_length: float = 0.250,
+    half_width: float = 0.226,
     wheel_signs: Tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0),
+    loaded: Optional[Sequence[bool]] = None,
 ) -> Tuple[float, float, float]:
     """Compute body-frame twist (vx, vy, wz) from wheel angular velocities [FL, FR, RL, RR] in rad/s."""
-    k = half_length + half_width
-    fl = w_fl * wheel_signs[0]
-    fr = w_fr * wheel_signs[1]
-    rl = w_rl * wheel_signs[2]
-    rr = w_rr * wheel_signs[3]
-
-    vx = wheel_radius * (fl + fr + rl + rr) / 4.0
-    vy = wheel_radius * (-fl + fr + rl - rr) / 4.0
-    wz = wheel_radius * (-fl + fr - rl + rr) / (4.0 * k)
-    return (vx, vy, wz)
+    kin = Mecanum(wheel_radius, half_length, half_width, wheel_signs)
+    return kin.forward((w_fl, w_fr, w_rl, w_rr), loaded=loaded)
 
 
 def ticks_delta_to_wheel_speeds(
@@ -399,23 +448,33 @@ class OdometryState:
     wz: float = 0.0
     wz_encoder: float = 0.0
     wz_imu: float = 0.0
+    wz_diff: float = 0.0
     wheel_speeds_rad_s: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    loaded_wheels: Tuple[bool, bool, bool, bool] = (True, True, True, True)
+    airborne: bool = False
+    slip_detected: bool = False
     imu_active: bool = False
     encoder_active: bool = False
+    tof_active: bool = False
+    floor_level: str = 'ground'
     temperature_c: float = 25.0
     fusion_source: str = 'idle'
 
 
 class ImuEncoderOdometryEstimator:
     """
-    Pure-Python odometry estimator fusing MPU-6050 IMU and 4-wheel mecanum encoders.
+    Pure-Python odometry estimator fusing IMU, 4-wheel mecanum encoders, and 3 downward ToFs.
 
-    - Linear velocity `(vx, vy)` comes from wheel encoders via mecanum forward kinematics.
-    - Angular velocity `wz` comes from bias-calibrated MPU-6050 gyro `gz` when fresh,
-      falling back to encoder `wz` when IMU data is absent or stale.
+    - Linear velocity `(vx, vy)` comes from loaded-wheel mecanum forward kinematics
+      (`Mecanum.forward(w, loaded=...)`), ignoring lifted front/rear wheels during climbs.
+    - 3 downward ToFs (`/tof/front/range`, `/tof/mid/range`, `/tof/rear/range`) determine
+      the wheel-contact mask, pause planar integration when >= 2 ToFs are airborne, and
+      confirm vertical elevation `z` across Ground (0.00 m), Ramp, Level 1 (0.60 m), and
+      Level 2 (0.90 m).
+    - Angular velocity `wz` comes from bias-calibrated gyro `gz` when fresh, with automatic
+      fallback to encoder `wz` if IMU data times out, plus encoder-vs-IMU slip detection.
     - Roll & pitch combine gyro integration with accelerometer gravity alignment via a
       complementary filter.
-    - Pose `(x, y, yaw)` is integrated using midpoint (trapezoidal) heading propagation.
     """
 
     def __init__(
@@ -424,13 +483,29 @@ class ImuEncoderOdometryEstimator:
         initial_pose: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0),
         imu_timeout_s: float = 0.25,
         encoder_timeout_s: float = 0.25,
+        tof_timeout_s: float = 0.50,
+        nominal_tof_height_m: float = 0.15,
+        tof_lift_margin_m: float = 0.05,
+        slip_wz_threshold_rad_s: float = 0.25,
+        slip_linear_damping: float = 1.0,
         complementary_alpha: float = 0.98,
         max_dt_s: float = 0.25,
         calibration_samples: int = 0,
     ) -> None:
         self.encoder_config = encoder_config or EncoderConfig()
+        self._mecanum = Mecanum(
+            self.encoder_config.wheel_radius,
+            self.encoder_config.half_length,
+            self.encoder_config.half_width,
+            self.encoder_config.wheel_signs,
+        )
         self.imu_timeout_s = float(imu_timeout_s)
         self.encoder_timeout_s = float(encoder_timeout_s)
+        self.tof_timeout_s = float(tof_timeout_s)
+        self.nominal_tof_height_m = float(nominal_tof_height_m)
+        self.tof_lift_margin_m = float(tof_lift_margin_m)
+        self.slip_wz_threshold_rad_s = float(slip_wz_threshold_rad_s)
+        self.slip_linear_damping = max(0.0, min(1.0, float(slip_linear_damping)))
         self.complementary_alpha = max(0.0, min(1.0, float(complementary_alpha)))
         self.max_dt_s = float(max_dt_s)
 
@@ -440,11 +515,13 @@ class ImuEncoderOdometryEstimator:
         self._calibrated = (self._target_cal_samples == 0)
 
         ix, iy, iz, iyaw = initial_pose
+        self._floor_z = float(iz)
         self.state = OdometryState(
             x=float(ix),
             y=float(iy),
             z=float(iz),
             yaw=wrap_angle(float(iyaw)),
+            floor_level=self._classify_level(float(iz)),
         )
 
         self._last_imu_t: Optional[float] = None
@@ -457,17 +534,30 @@ class ImuEncoderOdometryEstimator:
         self._latest_wheel_speeds: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
         self._latest_enc_twist: Tuple[float, float, float] = (0.0, 0.0, 0.0)
 
+        # 3 downward ToFs: 'front', 'mid', 'rear' -> (range_m, timestamp_s)
+        self._tof_readings: Dict[str, Tuple[float, float]] = {}
+
+    @staticmethod
+    def _classify_level(z_m: float) -> str:
+        if z_m < 0.28:
+            return 'ground'
+        if z_m >= 0.78:
+            return 'level_2'
+        return 'level_1'
+
     @property
     def is_calibrated(self) -> bool:
         return self._calibrated
 
     def reset(self, initial_pose: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)) -> None:
         ix, iy, iz, iyaw = initial_pose
+        self._floor_z = float(iz)
         self.state = OdometryState(
             x=float(ix),
             y=float(iy),
             z=float(iz),
             yaw=wrap_angle(float(iyaw)),
+            floor_level=self._classify_level(float(iz)),
         )
         self._last_imu_t = None
         self._last_enc_t = None
@@ -477,11 +567,60 @@ class ImuEncoderOdometryEstimator:
         self._latest_imu = None
         self._latest_wheel_speeds = (0.0, 0.0, 0.0, 0.0)
         self._latest_enc_twist = (0.0, 0.0, 0.0)
+        self._tof_readings.clear()
 
     def set_bias(self, bias: MPU6050Bias) -> None:
         self.bias = bias
         self._calibrated = True
         self._cal_buffer.clear()
+
+    def update_tof(
+        self,
+        sensor_name: str,
+        range_m: float,
+        timestamp_s: float,
+        min_range_m: float = 0.04,
+        max_range_m: float = 1.36,
+    ) -> None:
+        """Ingest a downward ToF range measurement ('front', 'mid', or 'rear')."""
+        name = sensor_name.strip().lower()
+        if name not in ('front', 'mid', 'rear'):
+            raise ValueError(f"Expected downward ToF name in ('front', 'mid', 'rear'); got {sensor_name!r}")
+        r = float(range_m)
+        if math.isnan(r):
+            return
+        if math.isinf(r) or r > max_range_m:
+            # Out of range downward means open air / high lift beyond max_range_m
+            r = max_range_m + 0.10
+        elif r < min_range_m:
+            return
+        self._tof_readings[name] = (r, float(timestamp_s))
+
+    def _evaluate_tof_contact(
+        self, ts: float
+    ) -> Tuple[Tuple[bool, bool, bool, bool], bool, bool, Dict[str, float]]:
+        """Return (loaded_wheels[FL,FR,RL,RR], airborne, tof_active, fresh_ranges_m)."""
+        fresh: Dict[str, float] = {}
+        for name in ('front', 'mid', 'rear'):
+            rec = self._tof_readings.get(name)
+            if rec is not None and (ts - rec[1]) <= self.tof_timeout_s:
+                fresh[name] = rec[0]
+
+        if not fresh:
+            return (True, True, True, True), False, False, fresh
+
+        lift_thresh = self.nominal_tof_height_m + self.tof_lift_margin_m
+        front_lifted = ('front' in fresh) and (fresh['front'] > lift_thresh)
+        mid_lifted = ('mid' in fresh) and (fresh['mid'] > lift_thresh)
+        rear_lifted = ('rear' in fresh) and (fresh['rear'] > lift_thresh)
+
+        n_lifted = int(front_lifted) + int(mid_lifted) + int(rear_lifted)
+        airborne = n_lifted >= 2
+
+        front_loaded = not front_lifted
+        rear_loaded = not rear_lifted
+        loaded = (front_loaded, front_loaded, rear_loaded, rear_loaded)
+        return loaded, airborne, True, fresh
 
     def update_imu(self, sample: MPU6050Sample) -> None:
         """Ingest an MPU-6050 IMU measurement, calibrate if requested, and update roll/pitch."""
@@ -550,19 +689,15 @@ class ImuEncoderOdometryEstimator:
             float(wheel_speeds_rad_s[2]),
             float(wheel_speeds_rad_s[3]),
         )
-        cfg = self.encoder_config
-        vx, vy, wz = mecanum_forward_kinematics(
-            *speeds,
-            wheel_radius=cfg.wheel_radius,
-            half_length=cfg.half_length,
-            half_width=cfg.half_width,
-            wheel_signs=cfg.wheel_signs,
-        )
-        scale = cfg.odom_linear_scale
+        ts = float(timestamp_s)
+        loaded, _, _, _ = self._evaluate_tof_contact(ts)
+        vx, vy, wz = self._mecanum.forward(speeds, loaded=loaded)
+        scale = self.encoder_config.odom_linear_scale
         self._latest_wheel_speeds = speeds
         self._latest_enc_twist = (vx * scale, vy * scale, wz * scale)
-        self._last_enc_t = float(timestamp_s)
+        self._last_enc_t = ts
         self.state.wheel_speeds_rad_s = speeds
+        self.state.loaded_wheels = loaded
         self.state.vx, self.state.vy, self.state.wz_encoder = self._latest_enc_twist
 
     def update_encoders_from_ticks(
@@ -618,7 +753,7 @@ class ImuEncoderOdometryEstimator:
         self._last_enc_t = ts
 
     def step(self, timestamp_s: float) -> OdometryState:
-        """Propagate 2D odometry pose `(x, y, yaw)` up to `timestamp_s` using fused IMU + encoder twist."""
+        """Propagate 3D odometry pose `(x, y, z, yaw)` up to `timestamp_s` using IMU + encoders + ToFs."""
         ts = float(timestamp_s)
         imu_fresh = (
             self._calibrated
@@ -630,10 +765,30 @@ class ImuEncoderOdometryEstimator:
             self._last_enc_t is not None
             and (ts - self._last_enc_t) <= self.encoder_timeout_s
         )
+        loaded, airborne, tof_active, fresh_tofs = self._evaluate_tof_contact(ts)
 
-        vx, vy, wz_enc = self._latest_enc_twist if enc_fresh else (0.0, 0.0, 0.0)
+        if enc_fresh and not airborne:
+            scale = self.encoder_config.odom_linear_scale
+            vx_raw, vy_raw, wz_raw = self._mecanum.forward(self._latest_wheel_speeds, loaded=loaded)
+            vx, vy, wz_enc = vx_raw * scale, vy_raw * scale, wz_raw * scale
+            self._latest_enc_twist = (vx, vy, wz_enc)
+        else:
+            vx, vy, wz_enc = (0.0, 0.0, 0.0)
+
         wz_imu = self._latest_imu.gz if (imu_fresh and self._latest_imu is not None) else 0.0
         wz = wz_imu if imu_fresh else wz_enc
+
+        # Encoder-vs-IMU yaw-rate slip check
+        wz_diff = abs(wz_enc - wz_imu) if (imu_fresh and enc_fresh and not airborne) else 0.0
+        slip_detected = (
+            imu_fresh
+            and enc_fresh
+            and not airborne
+            and wz_diff > self.slip_wz_threshold_rad_s
+        )
+        if slip_detected:
+            vx *= self.slip_linear_damping
+            vy *= self.slip_linear_damping
 
         if self._last_step_t is not None:
             dt = ts - self._last_step_t
@@ -641,9 +796,32 @@ class ImuEncoderOdometryEstimator:
                 yaw_mid = self.state.yaw + 0.5 * wz * dt
                 cos_y = math.cos(yaw_mid)
                 sin_y = math.sin(yaw_mid)
-                self.state.x += (vx * cos_y - vy * sin_y) * dt
-                self.state.y += (vx * sin_y + vy * cos_y) * dt
+                if not airborne:
+                    self.state.x += (vx * cos_y - vy * sin_y) * dt
+                    self.state.y += (vx * sin_y + vy * cos_y) * dt
                 self.state.yaw = wrap_angle(self.state.yaw + wz * dt)
+
+                # Vertical elevation z confirmation from IMU pitch + downward ToFs
+                if not airborne and abs(self.state.pitch) > 0.07 and abs(vx) > 0.02:
+                    # On ramp: positive pitch is nose-up in odometry.py complementary filter
+                    self._floor_z = max(0.0, min(0.90, self._floor_z + vx * math.sin(self.state.pitch) * dt))
+                    self.state.z = self._floor_z
+                elif tof_active and airborne:
+                    # During chassis lift, reflect lift clearance above current floor
+                    vals = sorted(fresh_tofs.values())
+                    med_r = vals[len(vals) // 2]
+                    lift_delta = max(0.0, min(0.95, med_r - self.nominal_tof_height_m))
+                    self.state.z = self._floor_z + lift_delta
+                elif tof_active:
+                    # All/most wheels grounded on a flat surface: snap cleanly when near L1/L2/Ground
+                    if abs(self.state.pitch) < 0.05:
+                        if abs(self._floor_z - 0.60) < 0.08:
+                            self._floor_z = 0.60
+                        elif abs(self._floor_z - 0.90) < 0.08:
+                            self._floor_z = 0.90
+                        elif self._floor_z < 0.08:
+                            self._floor_z = 0.00
+                    self.state.z = self._floor_z
 
         self._last_step_t = ts
         self.state.vx = vx
@@ -651,9 +829,20 @@ class ImuEncoderOdometryEstimator:
         self.state.wz = wz
         self.state.wz_encoder = wz_enc
         self.state.wz_imu = wz_imu
+        self.state.wz_diff = wz_diff
+        self.state.loaded_wheels = loaded
+        self.state.airborne = airborne
+        self.state.slip_detected = slip_detected
         self.state.imu_active = imu_fresh
         self.state.encoder_active = enc_fresh
-        if imu_fresh and enc_fresh:
+        self.state.tof_active = tof_active
+        self.state.floor_level = self._classify_level(self.state.z)
+
+        if airborne:
+            self.state.fusion_source = 'airborne_tof_paused'
+        elif imu_fresh and enc_fresh and tof_active:
+            self.state.fusion_source = 'imu+encoder+tof'
+        elif imu_fresh and enc_fresh:
             self.state.fusion_source = 'imu+encoder'
         elif enc_fresh:
             self.state.fusion_source = 'encoder_only'
@@ -712,13 +901,23 @@ class OdometryNode(Node):
         self.declare_parameter('calibrate_on_startup', False)
         self.declare_parameter('calibration_samples', 100)
 
-        # Encoder & mecanum chassis geometry parameters
-        self.declare_parameter('wheel_radius', 0.075)
-        self.declare_parameter('half_length', 0.25)
-        self.declare_parameter('half_width', 0.25)
+        # Encoder & mecanum chassis geometry parameters (CAD v9 defaults)
+        self.declare_parameter('wheel_radius', 0.050)
+        self.declare_parameter('half_length', 0.250)
+        self.declare_parameter('half_width', 0.226)
         self.declare_parameter('wheel_signs', [1.0, 1.0, 1.0, 1.0])
         self.declare_parameter('ticks_per_rev', 4096.0)
         self.declare_parameter('odom_linear_scale', 1.0)
+
+        # Downward ToF confirmation & encoder-vs-IMU slip check parameters
+        self.declare_parameter('tof_front_topic', '/tof/front/range')
+        self.declare_parameter('tof_mid_topic', '/tof/mid/range')
+        self.declare_parameter('tof_rear_topic', '/tof/rear/range')
+        self.declare_parameter('tof_timeout_s', 0.50)
+        self.declare_parameter('nominal_tof_height_m', 0.15)
+        self.declare_parameter('tof_lift_margin_m', 0.05)
+        self.declare_parameter('slip_wz_threshold_rad_s', 0.25)
+        self.declare_parameter('slip_linear_damping', 0.50)
 
         # Sensor fusion parameters
         self.declare_parameter('imu_timeout_s', 0.25)
@@ -751,6 +950,11 @@ class OdometryNode(Node):
             initial_pose=initial_pose,
             imu_timeout_s=float(self.get_parameter('imu_timeout_s').value),
             encoder_timeout_s=float(self.get_parameter('encoder_timeout_s').value),
+            tof_timeout_s=float(self.get_parameter('tof_timeout_s').value),
+            nominal_tof_height_m=float(self.get_parameter('nominal_tof_height_m').value),
+            tof_lift_margin_m=float(self.get_parameter('tof_lift_margin_m').value),
+            slip_wz_threshold_rad_s=float(self.get_parameter('slip_wz_threshold_rad_s').value),
+            slip_linear_damping=float(self.get_parameter('slip_linear_damping').value),
             complementary_alpha=float(self.get_parameter('complementary_alpha').value),
             calibration_samples=cal_count,
         )
@@ -812,6 +1016,26 @@ class OdometryNode(Node):
                 self._wheel_ticks_cb,
                 20,
             )
+
+        # 3 downward ToF subscriptions for wheel-lift contact mask & elevation z confirmation
+        self.create_subscription(
+            Range,
+            str(self.get_parameter('tof_front_topic').value),
+            lambda m: self._tof_cb('front', m),
+            10,
+        )
+        self.create_subscription(
+            Range,
+            str(self.get_parameter('tof_mid_topic').value),
+            lambda m: self._tof_cb('mid', m),
+            10,
+        )
+        self.create_subscription(
+            Range,
+            str(self.get_parameter('tof_rear_topic').value),
+            lambda m: self._tof_cb('rear', m),
+            10,
+        )
 
         self.odom_pub = self.create_publisher(
             Odometry, str(self.get_parameter('odom_topic').value), 20
@@ -899,6 +1123,15 @@ class OdometryNode(Node):
             return
         self.estimator.update_encoders_from_ticks(msg.data[:4], self._now_sec())
 
+    def _tof_cb(self, sensor_name: str, msg: Range) -> None:
+        self.estimator.update_tof(
+            sensor_name=sensor_name,
+            range_m=float(msg.range),
+            timestamp_s=self._now_sec(msg.header.stamp),
+            min_range_m=float(msg.min_range),
+            max_range_m=float(msg.max_range),
+        )
+
     def _publish_odometry(self) -> None:
         now = self.get_clock().now()
         stamp = now.to_msg()
@@ -920,8 +1153,9 @@ class OdometryNode(Node):
         odom_msg.pose.pose.orientation.y = qy
         odom_msg.pose.pose.orientation.z = qz
         odom_msg.pose.pose.orientation.w = qw
-        odom_msg.pose.covariance[0] = 0.01
-        odom_msg.pose.covariance[7] = 0.01
+        lin_cov = 0.25 if (st.slip_detected or st.airborne) else 0.01
+        odom_msg.pose.covariance[0] = lin_cov
+        odom_msg.pose.covariance[7] = lin_cov
         odom_msg.pose.covariance[14] = 0.02
         odom_msg.pose.covariance[21] = 0.01
         odom_msg.pose.covariance[28] = 0.01
@@ -930,8 +1164,8 @@ class OdometryNode(Node):
         odom_msg.twist.twist.linear.x = st.vx
         odom_msg.twist.twist.linear.y = st.vy
         odom_msg.twist.twist.angular.z = st.wz
-        odom_msg.twist.covariance[0] = 0.01
-        odom_msg.twist.covariance[7] = 0.01
+        odom_msg.twist.covariance[0] = lin_cov
+        odom_msg.twist.covariance[7] = lin_cov
         odom_msg.twist.covariance[35] = 0.002 if st.imu_active else 0.02
         self.odom_pub.publish(odom_msg)
 
@@ -953,7 +1187,13 @@ class OdometryNode(Node):
             'fusion_source': st.fusion_source,
             'imu_active': st.imu_active,
             'encoder_active': st.encoder_active,
+            'tof_active': st.tof_active,
             'calibrated': self.estimator.is_calibrated,
+            'loaded_wheels': list(st.loaded_wheels),
+            'airborne': st.airborne,
+            'slip_detected': st.slip_detected,
+            'wz_diff': round(st.wz_diff, 4),
+            'floor_level': st.floor_level,
             'temperature_c': round(st.temperature_c, 2),
             'pose': {
                 'x': round(st.x, 4),
