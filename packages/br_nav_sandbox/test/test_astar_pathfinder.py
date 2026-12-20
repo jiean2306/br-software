@@ -184,3 +184,123 @@ def test_full_l1_pipeline_lidar_to_costmap_to_astar():
         assert not ((-1.80 < wx < 1.80) and (-1.80 < wy < 1.80)), (
             f'Waypoint ({wx:.2f}, {wy:.2f}) violated L2 inscribed clearance!'
         )
+
+
+def test_option_b_oriented_rectangle_narrow_corridor():
+    """
+    Option B verification on a 0.70 m center-to-center horizontal corridor
+    (walls at cy=13 and cy=27, center at cy=20 -> d = 0.35 m to each wall):
+      * BR v9 padded box: L+2p = 0.742 m (half_l = 0.371 m), W+2p = 0.590 m (half_w = 0.295 m)
+      * Distance d = 0.35 m lies right inside the ambiguous band (0.295 < 0.35 <= 0.474 m).
+      * Lengthwise (yaw = 0 rad, width across corridor): MUST PASS!
+      * Sideways (yaw = pi/2 rad, length across corridor): MUST BE BLOCKED!
+      * A* must plan cleanly through the corridor along +X (yaw = 0).
+    """
+    width, height = 60, 41
+    res = 0.05
+    occ = [0] * (width * height)
+    # Build two parallel horizontal walls at y = 0.65 m (cy=13) and y = 1.35 m (cy=27)
+    for cx in range(10, 50):
+        occ[13 * width + cx] = 100
+        occ[27 * width + cx] = 100
+
+    gen = TraversabilityCostmapGenerator(
+        grid_resolution=res,
+        robot_length_m=0.692,
+        robot_width_m=0.540,
+        footprint_padding_m=0.025,
+        inflation_radius=0.80,
+        cost_scaling_factor=5.0,
+        enforce_l1_arena_bounds=False,
+    )
+    costmap_254, grid_100 = gen.generate_occupancy_grid_100(
+        occ, width=width, height=height, origin_x=0.0, origin_y=0.0
+    )
+
+    planner = CostAwareAStarPlanner(
+        allow_diagonal=True,
+        cost_penalty_weight=4.0,
+        robot_length_m=0.692,
+        robot_width_m=0.540,
+        footprint_padding_m=0.025,
+        cost_scaling_factor=5.0,
+    )
+
+    mid_cell = (30, 20)
+    # Confirm mid_cell is in the ambiguous band (not inscribed, not free)
+    mid_cost = costmap_254[20 * width + 30]
+    assert planner._circumscribed_cost_254 <= mid_cost < COST_INSCRIBED
+
+    # Lengthwise (nose along +X, width 0.59 m < 0.70 m corridor) -> PASS
+    assert planner.is_pose_traversable(mid_cell, 0.0, costmap_254, width, height, res)
+    # Sideways (nose along +Y, length 0.742 m > 0.70 m corridor) -> BLOCKED
+    assert not planner.is_pose_traversable(
+        mid_cell, math.pi / 2.0, costmap_254, width, height, res
+    )
+
+    # Full A* + LOS smoothing through the narrow corridor (tested via OccupancyGrid 100!)
+    result = planner.plan_on_occupancy_grid_100(
+        grid_100=grid_100,
+        width=width,
+        height=height,
+        resolution=res,
+        origin_x=0.0,
+        origin_y=0.0,
+        start_world=(0.45, 1.025),
+        goal_world=(2.55, 1.025),
+        start_yaw=0.0,
+    )
+    assert result.success, f'Expected Option B A* to pass lengthwise through 0.70 m corridor: {result.reason}'
+    # Path should stay centered inside the corridor around y ~= 1.025 m
+    assert all(0.90 <= wy <= 1.15 for _, wy in result.path_world)
+
+
+def test_option_b_los_checks_heading_against_wall():
+    """
+    Verify _has_safe_los uses the segment heading in the ambiguous band (0.295 < d <= 0.474 m):
+      * Vertical wall at cx = 20 (x = 1.00 m).
+      * Cell cx = 13 is 7 cells = 0.35 m away (outside r_inscribed = 0.295 m, inside half_l = 0.371 m).
+      * Moving PARALLEL to the wall along +Y (yaw = pi/2): side clearance 0.295 m < 0.35 m -> SAFE!
+      * Moving HEAD-ON toward the wall along +X (yaw = 0) up to cx = 13: nose 0.371 m > 0.35 m -> REJECTED!
+    """
+    width, height = 40, 40
+    res = 0.05
+    occ = [0] * (width * height)
+    # Vertical wall at cx = 20, cy in [5..34]
+    for cy in range(5, 35):
+        occ[cy * width + 20] = 100
+
+    gen = TraversabilityCostmapGenerator(
+        grid_resolution=res,
+        robot_length_m=0.692,
+        robot_width_m=0.540,
+        footprint_padding_m=0.025,
+        inflation_radius=0.80,
+        cost_scaling_factor=5.0,
+        enforce_l1_arena_bounds=False,
+    )
+    costmap_254 = gen.generate_costmap_254(
+        occ, width=width, height=height, origin_x=0.0, origin_y=0.0
+    )
+
+    planner = CostAwareAStarPlanner(
+        allow_diagonal=True,
+        cost_penalty_weight=4.0,
+        robot_length_m=0.692,
+        robot_width_m=0.540,
+        footprint_padding_m=0.025,
+        cost_scaling_factor=5.0,
+    )
+
+    # Confirm cx = 13 is strictly in the ambiguous band (not inscribed!)
+    c_13 = costmap_254[20 * width + 13]
+    assert planner._circumscribed_cost_254 <= c_13 < COST_INSCRIBED
+
+    # 1. Parallel LOS ray along +Y at cx = 13 (d = 0.35 m, width clearance 0.295 m) -> SAFE
+    assert planner._has_safe_los(
+        (13, 10), (13, 28), costmap_254, width, height, max_los_cost=252, resolution=res
+    )
+    # 2. Head-on LOS ray along +X ending at cx = 13 (d = 0.35 m, nose length 0.371 m) -> REJECTED
+    assert not planner._has_safe_los(
+        (8, 20), (13, 20), costmap_254, width, height, max_los_cost=252, resolution=res
+    )
