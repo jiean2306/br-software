@@ -10,6 +10,7 @@ from br_nav_sandbox.traversability_costmap import (
     TraversabilityCostmapGenerator,
     cost100_to_cost254,
     cost254_to_cost100,
+    derive_rectangular_radii,
     is_point_restricted_on_l1,
 )
 
@@ -118,3 +119,58 @@ def test_single_obstacle_inflation_symmetry():
 
     # 17 cells away (0.85 m > inflation_radius) must be COST_FREE (0)
     assert costmap[center_cy * width + (center_cx + 17)] == COST_FREE
+
+
+def test_rectangular_derived_radii_and_ambiguous_band():
+    """Verify Option B derives exact inner/outer radii from L x W + padding."""
+    r_in, r_circ = derive_rectangular_radii(
+        robot_length_m=0.692,
+        robot_width_m=0.540,
+        footprint_padding_m=0.025,
+    )
+    assert math.isclose(r_in, 0.295, abs_tol=1e-6)
+    assert math.isclose(r_circ, math.hypot(0.371, 0.295), abs_tol=1e-6)
+
+    gen = TraversabilityCostmapGenerator(
+        grid_resolution=0.05,
+        robot_length_m=0.692,
+        robot_width_m=0.540,
+        footprint_padding_m=0.025,
+        inflation_radius=0.80,
+        cost_scaling_factor=5.0,
+        enforce_l1_arena_bounds=False,
+    )
+    assert math.isclose(gen.inscribed_radius, 0.295, abs_tol=1e-6)
+    assert math.isclose(gen.circumscribed_radius, math.hypot(0.371, 0.295), abs_tol=1e-6)
+
+    # Inside inscribed radius (0.29 m <= 0.295 m) -> COST_INSCRIBED (253)
+    assert gen.compute_cell_cost_254(0.29) == COST_INSCRIBED
+    # Inside ambiguous band (0.295 m < 0.35 m <= 0.474 m) -> decay cost in [1..252]
+    c_mid = gen.compute_cell_cost_254(0.35)
+    assert 1 <= c_mid < COST_INSCRIBED
+
+
+def test_extra_lethal_points_forwarded_in_occupancy_grid_100():
+    """Verify extra_lethal_points (ToF hazards) are marked lethal in generate_occupancy_grid_100."""
+    width, height = 21, 21
+    res = 0.05
+    occ = [0] * (width * height)
+    gen = TraversabilityCostmapGenerator(
+        grid_resolution=res,
+        robot_length_m=0.692,
+        robot_width_m=0.540,
+        footprint_padding_m=0.025,
+        inflation_radius=0.80,
+        enforce_l1_arena_bounds=False,
+    )
+    costmap_254, grid_100 = gen.generate_occupancy_grid_100(
+        occ,
+        width=width,
+        height=height,
+        origin_x=0.0,
+        origin_y=0.0,
+        extra_lethal_points=[(0.52, 0.52)],
+    )
+    idx = 10 * width + 10
+    assert costmap_254[idx] == COST_LETHAL
+    assert grid_100[idx] == 100
