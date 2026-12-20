@@ -5,9 +5,10 @@ for ABU Robocon 2027 BR (Ground, Level 1, and Level 2).
 
 Mathematical Formulation
 ------------------------
-The Builder Robot (BR v7) has footprint L x W ~= 0.70 m x 0.70 m (Rule 11.5):
-  * Inscribed radius:     r_inscribed     = 0.35 m
-  * Circumscribed radius: r_circumscribed = 0.70 / sqrt(2) ~= 0.495 m (~0.50 m)
+The Builder Robot (BR v9) has rectangular footprint L x W = 0.692 m x 0.540 m
+(+ padding p = 0.025 m -> half_l = 0.371 m, half_w = 0.295 m):
+  * Inscribed radius:     r_inscribed     = min(half_l, half_w) = 0.295 m
+  * Circumscribed radius: r_circumscribed = hypot(half_l, half_w) ~= 0.474 m
   * Inflation radius:     r_inflation     >= r_circumscribed (default 0.80 m)
 
 Exact Euclidean Distance Transform (EDT) yields distance d (meters) from every grid
@@ -49,6 +50,19 @@ COST_FREE = 0
 COST_INSCRIBED = 253
 COST_LETHAL = 254
 COST_UNKNOWN = 255
+
+
+def derive_rectangular_radii(
+    robot_length_m: float,
+    robot_width_m: float,
+    footprint_padding_m: float = 0.0,
+) -> Tuple[float, float]:
+    """Return (r_inscribed, r_circumscribed) for a padded L x W rectangular footprint."""
+    half_l = 0.5 * float(robot_length_m) + float(footprint_padding_m)
+    half_w = 0.5 * float(robot_width_m) + float(footprint_padding_m)
+    if half_l <= 0.0 or half_w <= 0.0:
+        raise ValueError('robot_length_m and robot_width_m must be positive')
+    return min(half_l, half_w), math.hypot(half_l, half_w)
 
 
 def cost254_to_cost100(cost_254: int) -> int:
@@ -214,7 +228,16 @@ class TraversabilityCostmapGenerator:
         team_side: str = 'red',
         enforce_l1_arena_bounds: bool = True,
         active_level: str = 'level_1',
+        robot_length_m: Optional[float] = None,
+        robot_width_m: Optional[float] = None,
+        footprint_padding_m: float = 0.0,
     ) -> None:
+        if robot_length_m is not None and robot_width_m is not None:
+            inscribed_radius, circumscribed_radius = derive_rectangular_radii(
+                robot_length_m, robot_width_m, footprint_padding_m
+            )
+            inflation_radius = max(float(inflation_radius), inscribed_radius)
+
         if grid_resolution <= 0.0:
             raise ValueError('grid_resolution must be positive')
         if inscribed_radius < 0.0:
@@ -232,6 +255,9 @@ class TraversabilityCostmapGenerator:
         self.team_side = str(team_side)
         self.enforce_l1_arena_bounds = bool(enforce_l1_arena_bounds)
         self.active_level = str(active_level)
+        self.robot_length_m = float(robot_length_m) if robot_length_m is not None else None
+        self.robot_width_m = float(robot_width_m) if robot_width_m is not None else None
+        self.footprint_padding_m = float(footprint_padding_m)
 
         # Cache of static boolean arena restriction masks keyed by (level, team, w, h, ox, oy, res)
         self._static_mask_cache: Dict[Tuple, np.ndarray] = {}
@@ -402,6 +428,7 @@ class TraversabilityCostmapGenerator:
         origin_y: float = -5.7,
         occupied_threshold: int = 50,
         preserve_unknown: bool = False,
+        extra_lethal_points: Optional[List[Tuple[float, float]]] = None,
     ) -> Tuple[List[int], List[int]]:
         """
         Return (costmap_254, grid_100) using fast vectorized mapping from [0..254] to [-1..100].
@@ -414,7 +441,7 @@ class TraversabilityCostmapGenerator:
             origin_y=origin_y,
             occupied_threshold=occupied_threshold,
             preserve_unknown=preserve_unknown,
-            extra_lethal_points=extra_lethal_points,  
+            extra_lethal_points=extra_lethal_points,
         )
         c_arr = np.asarray(costmap_254, dtype=np.int16)
         g_arr = np.zeros_like(c_arr, dtype=np.int8)
@@ -494,10 +521,11 @@ class TraversabilityCostmapNode(Node):
         self.declare_parameter('inflation_radius', 0.80)
         self.declare_parameter('cost_scaling_factor', 5.0)
         self.declare_parameter('grid_resolution', 0.05)
-        self.declare_parameter('inscribed_radius', 0.35)
-        self.declare_parameter('circumscribed_radius', 0.50)
-        self.declare_parameter('robot_length_m', 0.7025)
-        self.declare_parameter('robot_width_m', 0.6965)
+        self.declare_parameter('inscribed_radius', 0.295)
+        self.declare_parameter('circumscribed_radius', 0.474)
+        self.declare_parameter('robot_length_m', 0.692)
+        self.declare_parameter('robot_width_m', 0.540)
+        self.declare_parameter('footprint_padding_m', 0.025)
         self.declare_parameter('team_side', 'red')
         self.declare_parameter('enforce_l1_arena_bounds', True)
         self.declare_parameter('base_frame', 'base_link')
@@ -530,15 +558,18 @@ class TraversabilityCostmapNode(Node):
             Odometry, '/odom', self._odom_cb, 10
         )
         self.tof_hazards_sub = self.create_subscription(
-            MakerArray, '/br_tof_hazards', self._tof__hazards_cb, 10
+            MarkerArray, '/br_tof_hazards', self._tof_hazards_cb, 10
         )
 
         self.footprint_timer = self.create_timer(0.1, self._publish_footprint)
         self.republish_timer = self.create_timer(1.0, self._republish_latest_costmap)
 
         self.get_logger().info(
-            f'TraversabilityCostmapNode (Vectorized EDT Multi-Level) initialized: '
-            f'inscribed={self.generator.inscribed_radius:.2f}m, '
+            f'TraversabilityCostmapNode (Option B Rectangular EDT Multi-Level) initialized: '
+            f'L={self.generator.robot_length_m:.3f}m, W={self.generator.robot_width_m:.3f}m, '
+            f'pad={self.generator.footprint_padding_m:.3f}m, '
+            f'r_in={self.generator.inscribed_radius:.3f}m, '
+            f'r_circ={self.generator.circumscribed_radius:.3f}m, '
             f'inflation={self.generator.inflation_radius:.2f}m, '
             f'k={self.generator.cost_scaling_factor:.2f}, team={self.generator.team_side}.'
         )
@@ -549,9 +580,17 @@ class TraversabilityCostmapNode(Node):
         if self._latest_occ_grid is not None and 'grid_resolution' not in ov:
             res = float(self._latest_occ_grid.info.resolution)
 
-        inscribed = float(ov.get('inscribed_radius', self.get_parameter('inscribed_radius').value))
-        circumscribed = float(
-            ov.get('circumscribed_radius', self.get_parameter('circumscribed_radius').value)
+        robot_length = float(
+            ov.get('robot_length_m', self.get_parameter('robot_length_m').value)
+        )
+        robot_width = float(
+            ov.get('robot_width_m', self.get_parameter('robot_width_m').value)
+        )
+        padding = float(
+            ov.get('footprint_padding_m', self.get_parameter('footprint_padding_m').value)
+        )
+        inscribed, circumscribed = derive_rectangular_radii(
+            robot_length, robot_width, padding
         )
         inflation = max(
             inscribed,
@@ -577,14 +616,17 @@ class TraversabilityCostmapNode(Node):
             team_side=team_side,
             enforce_l1_arena_bounds=enforce_bounds,
             active_level=self._active_level,
+            robot_length_m=robot_length,
+            robot_width_m=robot_width,
+            footprint_padding_m=padding,
         )
 
     def _on_parameters_set(self, params) -> SetParametersResult:
         overrides: Dict[str, object] = {}
         for p in params:
-            if p.name in ('grid_resolution', 'cost_scaling_factor') and float(p.value) <= 0.0:
+            if p.name in ('grid_resolution', 'cost_scaling_factor', 'robot_length_m', 'robot_width_m') and float(p.value) <= 0.0:
                 return SetParametersResult(successful=False, reason=f'{p.name} must be > 0')
-            if p.name in ('inscribed_radius', 'inflation_radius') and float(p.value) < 0.0:
+            if p.name in ('inscribed_radius', 'inflation_radius', 'footprint_padding_m') and float(p.value) < 0.0:
                 return SetParametersResult(successful=False, reason=f'{p.name} must be >= 0')
             overrides[p.name] = p.value
 
@@ -740,8 +782,9 @@ class TraversabilityCostmapNode(Node):
         self.viz_pub.publish(m_array)
 
     def _publish_footprint(self) -> None:
-        half_l = 0.5 * float(self.get_parameter('robot_length_m').value)
-        half_w = 0.5 * float(self.get_parameter('robot_width_m').value)
+        pad = float(self.get_parameter('footprint_padding_m').value)
+        half_l = 0.5 * float(self.get_parameter('robot_length_m').value) + pad
+        half_w = 0.5 * float(self.get_parameter('robot_width_m').value) + pad
 
         poly = PolygonStamped()
         poly.header.stamp = self.get_clock().now().to_msg()
