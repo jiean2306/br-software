@@ -10,8 +10,14 @@
 /**:
   ros__parameters:
     grid_resolution: 0.05
-    inscribed_radius: 0.35
-    circumscribed_radius: 0.50
+    robot_length_m: 0.692
+    robot_width_m: 0.540
+    footprint_padding_m: 0.025
+    inflation_margin_m: 0.30
+    cost_scaling_factor: 5.0
+    wheel_radius: 0.050
+    half_length: 0.250
+    half_width: 0.226
     inflation_radius: 0.80
     cost_scaling_factor: 5.0
     map_frame: map
@@ -41,8 +47,8 @@ traversability_costmap:
     circumscribed_radius: 0.50
     inflation_radius: 0.80
     cost_scaling_factor: 5.0
-    robot_length_m: 0.7025
-    robot_width_m: 0.6965
+    robot_length_m: 0.692
+    robot_width_m: 0.540
     team_side: red
     enforce_l1_arena_bounds: true
 
@@ -96,7 +102,7 @@ odometry:
     imu_sample_rate_hz: 100.0
     calibrate_on_startup: true
     calibration_samples: 100
-    wheel_radius: 0.075
+    wheel_radius: 0.050
     half_length: 0.25
     half_width: 0.25
     wheel_signs: [1.0, 1.0, 1.0, 1.0]
