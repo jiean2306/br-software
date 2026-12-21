@@ -585,10 +585,12 @@ class L1SimBridgeNode(Node):
         self._wp_index: int = 0
 
         self._climb_active: bool = False
+        self._climb_mode: str = 'wheel_lift'   # 'wheel_lift' | 'ramp'
         self._climb_start_time: float = 0.0
         self._climb_duration: float = 1.8
         self._climb_start_pose: Tuple[float, float, float] = (self.x, self.y, self.z)
         self._climb_target_pose: Tuple[float, float, float] = (self.x, self.y, self.z)
+        self._ramp_waypoints: List[Tuple[float, float, float, float, float, str]] = []
         self._climb_stage_text: str = 'IDLE (4 Wheels Locked)'
         self._zone_label: str = 'Start/Retry Zone (Red) (0.00m)'
         self._min_lidar_dist: float = 8.0
@@ -809,9 +811,29 @@ class L1SimBridgeNode(Node):
     def _start_wheel_lift_climb(self, target_x: float, target_y: float, target_z: float) -> None:
         """Initiate the 3-stage Fusion 360 wheel-lifting step-climb transition."""
         self._climb_active = True
+        self._climb_mode = 'wheel_lift'
+        self._climb_duration = 1.8
         self._climb_start_time = self.get_clock().now().nanoseconds * 1e-9
         self._climb_start_pose = (self.x, self.y, self.z)
         self._climb_target_pose = (target_x, target_y, target_z)
+        self._stop_immediately()
+
+    def _start_ramp_ascent_l1(self) -> None:
+        """Drive BR smoothly up the 3.5m Red Ramp from Ground (+2.70) to Transfer Area & Level 1."""
+        self._climb_active = True
+        self._climb_mode = 'ramp'
+        self._climb_duration = 4.5
+        self._climb_start_time = self.get_clock().now().nanoseconds * 1e-9
+        self._climb_start_pose = (self.x, self.y, self.z)
+        self._climb_target_pose = (-2.50, -1.30, 0.60)
+        # Polyline: (x, y, z, pitch, yaw, stage_label)
+        self._ramp_waypoints = [
+            (self.x, self.y, self.z, 0.0, -0.5 * math.pi, 'RAMP ASCENT 1/3: Aligning to Red Ramp Foot'),
+            (-3.50,  2.70, 0.00, -0.1698, -0.5 * math.pi, 'RAMP ASCENT 2/3: Climbing 3.5m Red Ramp (+9.7 deg)'),
+            (-3.50, -0.80, 0.60, -0.1698, -0.5 * math.pi, 'RAMP ASCENT 2/3: Cresting Top of Red Ramp (+0.60m)'),
+            (-3.50, -1.30, 0.60,  0.0,    -0.5 * math.pi, 'RAMP ASCENT 3/3: Crossing Red Transfer Area'),
+            (-2.50, -1.30, 0.60,  0.0,    -0.5 * math.pi, 'RAMP ASCENT 3/3: Entering Level 1 Loading Zone'),
+        ]
         self._stop_immediately()
 
     def _climb_cmd_cb(self, msg: String) -> None:
@@ -871,8 +893,8 @@ class L1SimBridgeNode(Node):
             self._sync_gz_robot_pose(self.x, self.y, self.z, 0.0, self.yaw)
             self.get_logger().info('Mission Reset: BR placed at Start/Retry Zone (Red) (-4.35, -5.15, z=0.00m) in AUTO mode.')
         elif cmd == 'mission_climb_l1':
-            self._start_wheel_lift_climb(-2.50, -1.30, 0.60)
-            self.get_logger().info('Mission Wheel-Lift Climb: Ground -> Level 1 Transfer Staging (-2.50, -1.30, z=0.60m).')
+            self._start_ramp_ascent_l1()
+            self.get_logger().info('Mission Ramp Ascent: Ground -> 3.5m Red Ramp -> Level 1 Transfer Staging (-2.50, -1.30, z=0.60m).')
         elif cmd == 'mission_climb_l2':
             self._start_wheel_lift_climb(-0.95, 0.00, 0.90)
             self.get_logger().info('Mission Wheel-Lift Climb: Level 1 -> Level 2 Shared Area (-0.95, 0.00, z=0.90m).')
@@ -986,10 +1008,57 @@ class L1SimBridgeNode(Node):
             return False
 
         elapsed = now_sec - self._climb_start_time
-        u = min(1.0, max(0.0, elapsed / self._climb_duration))
+        u = min(1.0, max(0.0, elapsed / max(0.1, self._climb_duration)))
+        mono = time.monotonic()
+
+        if self._climb_mode == 'ramp' and len(self._ramp_waypoints) >= 2:
+            if u >= 1.0:
+                tx, ty, tz, _, tyaw, _ = self._ramp_waypoints[-1]
+                self.x, self.y, self.z = tx, ty, tz
+                self.pitch = 0.0
+                self.yaw = tyaw
+                self._climb_active = False
+                self._climb_mode = 'wheel_lift'
+                self._climb_stage_text = 'IDLE (4 Wheels Locked)'
+                self._zone_label = 'LEVEL 1 (+0.60m)'
+                self._gz_odom_ignore_until = mono + 0.45
+                self._sync_gz_robot_pose(self.x, self.y, self.z, 0.0, self.yaw)
+                return True
+
+            # Interpolate smoothly by arc length along the 3.5m Red Ramp polyline
+            seg_lens: List[float] = []
+            total_len = 0.0
+            for i in range(len(self._ramp_waypoints) - 1):
+                p0 = self._ramp_waypoints[i]
+                p1 = self._ramp_waypoints[i + 1]
+                d = math.sqrt((p1[0] - p0[0]) ** 2 + (p1[1] - p0[1]) ** 2 + (p1[2] - p0[2]) ** 2)
+                seg_lens.append(max(1e-4, d))
+                total_len += seg_lens[-1]
+
+            target_d = u * total_len
+            acc = 0.0
+            for i, slen in enumerate(seg_lens):
+                if acc + slen >= target_d or i == len(seg_lens) - 1:
+                    f = max(0.0, min(1.0, (target_d - acc) / slen))
+                    p0 = self._ramp_waypoints[i]
+                    p1 = self._ramp_waypoints[i + 1]
+                    self.x = p0[0] + f * (p1[0] - p0[0])
+                    self.y = p0[1] + f * (p1[1] - p0[1])
+                    self.z = p0[2] + f * (p1[2] - p0[2])
+                    self.pitch = p0[3] + f * (p1[3] - p0[3])
+                    self.yaw = p1[4]
+                    self._climb_stage_text = p1[5]
+                    _, _, self._zone_label = compute_terrain_elevation(self.x, self.y, self.z)
+                    break
+                acc += slen
+
+            if mono - self._gz_last_pose_sync >= 0.15:
+                self._gz_last_pose_sync = mono
+                self._sync_gz_robot_pose(self.x, self.y, self.z, self.pitch, self.yaw)
+            return True
+
         sx, sy, sz = self._climb_start_pose
         tx, ty, tz = self._climb_target_pose
-        mono = time.monotonic()
 
         if u < 0.34:
             # Stage 1: Front guides & front wheel legs lift, slight pitch-up
