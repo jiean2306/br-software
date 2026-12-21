@@ -44,7 +44,7 @@
   <joint name="lidar_joint" type="fixed">
     <parent link="base_link"/>
     <child link="lidar_link"/>
-    <origin xyz="0.0 0.0 0.25" rpy="0 0 0"/>
+    <origin xyz="0.0 0.0 0.18" rpy="0 0 0"/>
   </joint>
 
   <!-- Front downward VL53L1X (TCA9548A CH0) — TODO: measure xyz from base_link -->
@@ -131,7 +131,7 @@
     <origin xyz="0.00 0.00 0.12" rpy="0.0 0.0 0.0"/>
   </joint>
 
-  <!-- MMC5983MA Magnetometer (high on non-magnetic mast/top deck) — TODO: measure xyz -->
+  <!-- MEMSIC MMC5983MA Magnetometer (high on non-magnetic mast/top deck) — TODO: measure xyz -->
   <link name="mag_link">
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0"/>
