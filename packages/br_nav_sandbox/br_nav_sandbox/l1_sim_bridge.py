@@ -530,6 +530,7 @@ class L1SimBridgeNode(Node):
         self.declare_parameter('half_length', 0.250)
         self.declare_parameter('half_width', 0.226)
         self.declare_parameter('publish_internal_scan', True)
+        self.declare_parameter('publish_map_odom_tf', True)
         self.declare_parameter('tof_min_range', 0.04)
         self.declare_parameter('tof_max_range', 4.0)
         self.declare_parameter('publish_internal_odom', True)
@@ -766,6 +767,8 @@ class L1SimBridgeNode(Node):
         self.semantics_pub.publish(self._arena_semantics_msg)
 
     def _publish_static_transforms(self) -> None:
+        if not bool(self.get_parameter('publish_map_odom_tf').value):
+            return
         now = self.get_clock().now().to_msg()
         map_frame = str(self.get_parameter('map_frame').value)
         odom_frame = str(self.get_parameter('odom_frame').value)
