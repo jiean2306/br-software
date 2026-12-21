@@ -536,6 +536,12 @@ class L1SimBridgeNode(Node):
         self.declare_parameter('publish_internal_odom', True)
         self.declare_parameter('auto_follow_path', False)
         self.declare_parameter('follow_speed_mps', 0.65)
+        self.declare_parameter('lookahead_m', 0.45)
+        self.declare_parameter('follow_decel_mps2', 0.80)
+        self.declare_parameter('follow_kp_goal', 2.0)
+        self.declare_parameter('follow_kp_yaw', 2.0)
+        self.declare_parameter('follow_max_wz', 1.2)
+        self.declare_parameter('safety_cone_half_deg', 25.0)
         self.declare_parameter('num_beams', 360)
         self.declare_parameter('range_min', 0.08)
         self.declare_parameter('range_max', 8.0)
@@ -898,15 +904,14 @@ class L1SimBridgeNode(Node):
             self._start_wheel_lift_climb(-3.45, -1.30, 0.60)
 
         self._wp_index = 0
-        while (
-            self._wp_index + 1 < len(self._waypoints)
-            and math.hypot(
-                self._waypoints[self._wp_index][0] - self.x,
-                self._waypoints[self._wp_index][1] - self.y,
-            )
-            < 0.12
-        ):
-            self._wp_index += 1
+        # Advance initial segment pointer to closest segment on the new path
+        best_d = float('inf')
+        for idx in range(max(1, len(self._waypoints) - 1)):
+            wx, wy = self._waypoints[idx]
+            d = math.hypot(wx - self.x, wy - self.y)
+            if d < best_d:
+                best_d = d
+                self._wp_index = idx
 
     def _cmd_cb(self, msg: Twist) -> None:
         self._target_vx = float(msg.linear.x)
@@ -1086,68 +1091,126 @@ class L1SimBridgeNode(Node):
                     min_r = r
         return min_r
 
+    def _pure_pursuit_target(self, lookahead_m: float) -> Tuple[float, float]:
+        """
+        Project BR onto the active path segment and return the lookahead point
+        `lookahead_m` ahead along the polyline (ported from br-ros2-drive-stairs/br_nav/planner.py).
+        """
+        pts = self._waypoints
+        n = len(pts)
+        if n == 1:
+            return pts[0]
+
+        # 1. Find closest segment starting from self._wp_index
+        best_d = float('inf')
+        best_k = min(self._wp_index, n - 2)
+        for i in range(best_k, n - 1):
+            ax, ay = pts[i]
+            bx, by = pts[i + 1]
+            dx, dy = bx - ax, by - ay
+            l2 = dx * dx + dy * dy
+            t = 0.0 if l2 < 1e-12 else max(0.0, min(1.0, ((self.x - ax) * dx + (self.y - ay) * dy) / l2))
+            d = math.hypot(self.x - (ax + t * dx), self.y - (ay + t * dy))
+            if d < best_d:
+                best_d = d
+                best_k = i
+            elif d > best_d + 1.0:
+                break
+        self._wp_index = best_k
+
+        # 2. Walk `lookahead_m` forward along segments from the projected point
+        remaining = max(0.05, float(lookahead_m))
+        for i in range(best_k, n - 1):
+            ax, ay = pts[i]
+            bx, by = pts[i + 1]
+            if i == best_k:
+                dx, dy = bx - ax, by - ay
+                l2 = dx * dx + dy * dy
+                t = 0.0 if l2 < 1e-12 else max(0.0, min(1.0, ((self.x - ax) * dx + (self.y - ay) * dy) / l2))
+                ax, ay = ax + t * dx, ay + t * dy
+            seg_len = math.hypot(bx - ax, by - ay)
+            if seg_len >= remaining and seg_len > 1e-9:
+                f = remaining / seg_len
+                return (ax + (bx - ax) * f, ay + (by - ay) * f)
+            remaining -= seg_len
+        return pts[-1]
+
     def _update_path_follower(self) -> None:
         """
-        Decoupled holonomic mecanum path follower with proportional yaw alignment,
-        rectangular LiDAR safety shield, and ToF drop-off/rear emergency brake.
+        Holonomic pure-pursuit path follower (ported from br-ros2-drive-stairs/br_nav/planner.py
+        & navigator.py) with narrow +-25 deg rectangular LiDAR safety shield and deadlock-free
+        ToF drop-off / rear interlocks.
         """
         if not self._auto_mode or not self._waypoints or self._climb_active:
             return
-        if self._wp_index >= len(self._waypoints):
-            self._stop_immediately()
-            return
 
-        tx, ty = self._waypoints[self._wp_index]
-        dx = tx - self.x
-        dy = ty - self.y
-        dist = math.hypot(dx, dy)
-
-        while dist < 0.12 and self._wp_index + 1 < len(self._waypoints):
-            self._wp_index += 1
-            tx, ty = self._waypoints[self._wp_index]
-            dx = tx - self.x
-            dy = ty - self.y
-            dist = math.hypot(dx, dy)
-
-        if dist < 0.05 and self._wp_index == len(self._waypoints) - 1:
+        gx, gy = self._waypoints[-1]
+        goal_dist = math.hypot(gx - self.x, gy - self.y)
+        if goal_dist < 0.05:
             self._wp_index = len(self._waypoints)
             self._safety_brake_active = False
             self._stop_immediately()
             return
 
-        # Rectangular LiDAR safety shield + ToF cliff/rear emergency brake
-        move_dir_body = wrap_angle(math.atan2(dy, dx) - self.yaw)
-        pad = float(self.get_parameter('footprint_padding_m').value)
-        half_l = 0.5 * float(self.get_parameter('robot_length_m').value) + pad
-        half_w = 0.5 * float(self.get_parameter('robot_width_m').value) + pad
-        brake_dist = rect_edge_distance(move_dir_body, half_l, half_w) + 0.05
-        fwd_clearance = self._directional_lidar_clearance(move_dir_body, half_cone_rad=0.72)
+        # 1. Pure-pursuit lookahead target & smooth deceleration curve
+        lookahead = float(self.get_parameter('lookahead_m').value)
+        tx, ty = self._pure_pursuit_target(lookahead)
+        ex, ey = tx - self.x, ty - self.y
+        target_dist = math.hypot(ex, ey)
 
-        moving_backward = math.cos(move_dir_body) < -0.25
-        if (
-            fwd_clearance < brake_dist
-            or self._tof_cliff_stop
-            or (self._tof_rear_stop and moving_backward)
-        ):
-            self._safety_brake_active = True
-            self._stop_immediately()
-            return
-        self._safety_brake_active = False
+        vmax = float(self.get_parameter('follow_speed_mps').value)
+        decel = max(0.1, float(self.get_parameter('follow_decel_mps2').value))
+        kp_goal = float(self.get_parameter('follow_kp_goal').value)
+        speed = min(vmax, math.sqrt(2.0 * decel * goal_dist), max(0.15, kp_goal * goal_dist))
 
-        speed = min(float(self.get_parameter('follow_speed_mps').value), max(0.15, dist * 2.5))
-        world_vx = speed * (dx / max(1e-6, dist))
-        world_vy = speed * (dy / max(1e-6, dist))
+        if target_dist > 1e-6:
+            world_vx = speed * (ex / target_dist)
+            world_vy = speed * (ey / target_dist)
+        else:
+            world_vx = world_vy = 0.0
 
-        # Decoupled proportional yaw alignment toward lookahead waypoint
-        target_yaw = math.atan2(dy, dx)
-        yaw_err = wrap_angle(target_yaw - self.yaw)
-        desired_wz = max(-1.2, min(1.2, 2.0 * yaw_err))
-
+        # 2. Rotate desired velocity into body frame + smooth proportional yaw toward lookahead
         cos_y = math.cos(self.yaw)
         sin_y = math.sin(self.yaw)
         body_vx = world_vx * cos_y + world_vy * sin_y
         body_vy = -world_vx * sin_y + world_vy * cos_y
 
+        target_yaw = math.atan2(ey, ex) if target_dist > 0.08 else self.yaw
+        yaw_err = wrap_angle(target_yaw - self.yaw)
+        kp_yaw = float(self.get_parameter('follow_kp_yaw').value)
+        max_wz = float(self.get_parameter('follow_max_wz').value)
+        desired_wz = max(-max_wz, min(max_wz, kp_yaw * yaw_err))
+
+        # 3. Deadlock-free ToF rear interlock: ONLY block reversing (body_vx < 0);
+        #    allow BR to rotate (wz), strafe (body_vy), or drive forward away from rear obstacle!
+        if self._tof_rear_stop and body_vx < 0.0:
+            body_vx = 0.0
+
+        # 4. Cliff drop-off stop: halt translation immediately if downward ToF confirms drop-off
+        if self._tof_cliff_stop:
+            self._safety_brake_active = True
+            self._stop_immediately()
+            return
+
+        # 5. Narrow +-25 deg directional LiDAR safety shield along actual motion vector
+        if math.hypot(body_vx, body_vy) > 0.05:
+            move_dir_body = math.atan2(body_vy, body_vx)
+            half_cone = math.radians(float(self.get_parameter('safety_cone_half_deg').value))
+            half_l = 0.5 * float(self.get_parameter('robot_length_m').value)
+            half_w = 0.5 * float(self.get_parameter('robot_width_m').value)
+            brake_dist = rect_edge_distance(move_dir_body, half_l, half_w) + 0.02
+            fwd_clearance = self._directional_lidar_clearance(move_dir_body, half_cone_rad=half_cone)
+            if fwd_clearance < brake_dist:
+                self._safety_brake_active = True
+                # Halt translation toward obstacle, but still allow turning in place if needed
+                self._target_vx = 0.0
+                self._target_vy = 0.0
+                self._target_wz = desired_wz
+                self.vx = 0.0
+                self.vy = 0.0
+                return
+
+        self._safety_brake_active = False
         self._target_vx = body_vx
         self._target_vy = body_vy
         self._target_wz = desired_wz
