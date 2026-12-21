@@ -87,7 +87,7 @@ def ramp_face_pose(ranges, angle_min, angle_inc, mount, cut, ramp_x, ramp_dir, m
 
     cut: the part of the ramp above the scan plane, (xmin, ymin, xmax, ymax) (FieldModel.ramp_rect(scan height));
     ramp_x: (west, east) side edges of the ramp; ramp_dir: +1 if the ramp climbs towards +y, -1 towards -y.
-    Returns {"x", "y", "yaw", "n", "resid"} in the field frame (yaw absolute), or None. "x" averages both ends when both are
+    Returns {"x", "y", "yaw", "n", "resid"} in the map frame (yaw absolute), or None. "x" averages both ends when both are
     in view (the ramp's centre line is what matters: each wheel edge must stay on it)."""
     f = fit_face(ranges, angle_min, angle_inc, mount, min_points=min_points, **kw)
     if f is None or (f["right"] is None and f["left"] is None):
