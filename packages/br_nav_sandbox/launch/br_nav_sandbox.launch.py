@@ -25,6 +25,7 @@ from launch.actions import DeclareLaunchArgument, ExecuteProcess
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description() -> LaunchDescription:
@@ -81,11 +82,23 @@ def generate_launch_description() -> LaunchDescription:
         description='Whether to launch Gazebo Harmonic 3D physics simulator',
     )
     use_hardware_tof_arg = DeclareLaunchArgument(
-    'use_hardware_tof',
-    default_value='false',
-    description='Launch physical TCA9548A + 5x VL53L1X I2C driver (real robot only)',
+        'use_hardware_tof',
+        default_value='false',
+        description='Launch physical TCA9548A + 5x VL53L1X I2C driver (real robot only)',
+    )
+    use_hardware_odom_arg = DeclareLaunchArgument(
+        'use_hardware_odom',
+        default_value='false',
+        description='Launch physical BMI088+MMC5983MA IMU driver & fused wheel+IMU+ToF odometry node',
+    )
+    use_localizer_arg = DeclareLaunchArgument(
+        'use_localizer',
+        default_value='false',
+        description='Launch 400-particle LiDAR+IMU+odom localizer (publishes dynamic map -> odom TF)',
     )
     use_hardware_tof = LaunchConfiguration('use_hardware_tof')
+    use_hardware_odom = LaunchConfiguration('use_hardware_odom')
+    use_localizer = LaunchConfiguration('use_localizer')
     headless_arg = DeclareLaunchArgument(
         'headless',
         default_value='false',
@@ -170,7 +183,23 @@ def generate_launch_description() -> LaunchDescription:
         executable='l1_sim_bridge',
         name='l1_sim_bridge',
         output='screen',
-        parameters=[params_file],
+        parameters=[
+            params_file,
+            {
+                'publish_map_odom_tf': ParameterValue(
+                    PythonExpression(["'", use_localizer, "' != 'true'"]),
+                    value_type=bool,
+                ),
+                'publish_internal_odom': ParameterValue(
+                    PythonExpression(["'", use_hardware_odom, "' != 'true'"]),
+                    value_type=bool,
+                ),
+                'publish_internal_tof': ParameterValue(
+                    PythonExpression(["'", use_hardware_tof, "' != 'true'"]),
+                    value_type=bool,
+                ),
+            },
+        ],
     )
 
     occupancy_mapper_node = Node(
@@ -269,12 +298,39 @@ def generate_launch_description() -> LaunchDescription:
         condition=IfCondition(use_hardware_tof),
     ) 
 
-    tof_hazard_monitor_node =Node(
-        package= 'br_nav_sandbox',
-        executable= 'tof_hazard_monitor',
-        name= 'tof_hazard_monitor',
-        output= 'screen',
+    tof_hazard_monitor_node = Node(
+        package='br_nav_sandbox',
+        executable='tof_hazard_monitor',
+        name='tof_hazard_monitor',
+        output='screen',
         parameters=[params_file],
+    )
+
+    bmi088_mag_driver_node = Node(
+        package='br_nav_sandbox',
+        executable='bmi088_mag_driver',
+        name='bmi088_mag_driver',
+        output='screen',
+        parameters=[params_file],
+        condition=IfCondition(use_hardware_odom),
+    )
+
+    odometry_node = Node(
+        package='br_nav_sandbox',
+        executable='odometry',
+        name='odometry',
+        output='screen',
+        parameters=[params_file],
+        condition=IfCondition(use_hardware_odom),
+    )
+
+    localizer_node = Node(
+        package='br_nav_sandbox',
+        executable='localizer',
+        name='localizer',
+        output='screen',
+        parameters=[params_file, {'team_side': team_side}],
+        condition=IfCondition(use_localizer),
     )
 
     return LaunchDescription(
@@ -288,6 +344,8 @@ def generate_launch_description() -> LaunchDescription:
             world_arg,
             use_gazebo_arg,
             use_hardware_tof_arg,
+            use_hardware_odom_arg,
+            use_localizer_arg,
             headless_arg,
             use_rviz_arg,
             dual_views_arg,
@@ -309,5 +367,8 @@ def generate_launch_description() -> LaunchDescription:
             teleop_gui_node,
             tof_mux_driver_node,
             tof_hazard_monitor_node,
+            bmi088_mag_driver_node,
+            odometry_node,
+            localizer_node,
         ]
     )
