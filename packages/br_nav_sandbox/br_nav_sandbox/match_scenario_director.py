@@ -51,7 +51,8 @@ from br_nav_sandbox.arena_geometry import rgb_norm
 BR_START = (-4.35, -5.15, 0.00)
 TR_START = (-5.15, -5.15, 0.00)
 
-BR_STAIRS_APPROACH = (-3.50, -3.25, 0.00)
+BR_RAMP_APPROACH = (-3.50, 3.25, 0.00)
+BR_STAIRS_APPROACH = BR_RAMP_APPROACH        # Alias kept for backward compatibility
 BR_TRANSFER_STAGE = (-2.50, -1.30, 0.60)
 BR_TOWER1_APPROACH = (-2.22, -2.22, 0.60)   # Standoff for Red South L1 spot (-2.72, -2.72)
 BR_TOWER2_APPROACH = (-0.55, 2.45, 0.60)    # Standoff for North L1 Shared spot (0.00, +2.72)
@@ -143,15 +144,15 @@ def build_official_match_sequence() -> List[MissionStep]:
     """
     return [
         MissionStep(
-            name='PHASE 1a: BR Approaches Red Stairs (Ground A*)',
-            description='BR drives via Ground A* to Stairs; TR harvests Earth Block #1 from Storage Area',
+            name='PHASE 1a: BR Approaches Red Ramp (Ground A*)',
+            description='BR drives via Ground A* to North Red Ramp foot (-3.50, +3.25); TR harvests Earth Block #1',
             tr_task='fetch_earth',
             br_task='nav_goal',
-            br_goal=BR_STAIRS_APPROACH,
+            br_goal=BR_RAMP_APPROACH,
         ),
         MissionStep(
-            name='PHASE 1b: BR Climbs to Level 1 & Waits at Loading Zone',
-            description='BR activates 3-Stage Wheel-Lift onto Level 1 while TR delivers Earth Block #1 via Red Ramp',
+            name='PHASE 1b: BR Drives Up 3.5m Red Ramp to Level 1',
+            description='BR ascends the 3.5m Red Ramp onto Transfer Area & Level 1 while TR delivers Earth Block #1',
             tr_task='wait_deliver_earth',
             br_task='climb_l1',
             br_goal=BR_TRANSFER_STAGE,
